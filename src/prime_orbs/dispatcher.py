@@ -63,7 +63,7 @@ export LOGNAME="${LOGNAME:-$USER}"
 amp_dirs="$HOME/.amp/bin:/opt/git/bin:$HOME/.local/bin:$HOME/.nix-profile/bin"
 export PATH="$amp_dirs:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 cd "$HOME" 2>/dev/null || cd /
-mkdir -p "${HOME}/.config/amp"
+mkdir -p "${HOME}/.config/amp" "${HOME}/.amp"
 [ -f "${HOME}/.config/amp/settings.json" ] || printf '{}\n' > "${HOME}/.config/amp/settings.json"
 if [ "${PRIME_ORB_UPDATE_AMP:-1}" = "1" ] && command -v amp >/dev/null 2>&1; then
   amp update --porcelain || true
@@ -81,11 +81,40 @@ if [ -n "$amp_bin" ]; then
   # Fault the full ~150MB single-file amp binary into guest RAM/page cache so memory-forked
   # and standby VMs skip cold virtio-blk reads when bootstrap and headless launch amp.
   cat "$amp_bin" >/dev/null 2>&1 || true
-  "$amp_bin" orb bootstrap --version >/dev/null 2>&1 || "$amp_bin" --version >/dev/null 2>&1 || true
+  amp_ver="$("$amp_bin" --version 2>/dev/null | awk '{print $1}' || true)"
+  if [ -n "$amp_ver" ]; then
+    # Tell amp-headless-update-binary the preinstalled CLI release so it checks
+    # cli-version.txt via curl (~70ms) instead of spawning a second `amp update` (~400ms)
+    # when the binary is already current.
+    printf 'template %s\n' "$amp_ver" > "${HOME}/.amp/prepared-headless-release"
+  fi
 fi
 getent ahosts ampcode.com tunnel.ampcode.com static.ampcode.com >/dev/null 2>&1 || true
 rm -f "${HOME}/.amp-bootstrap.log"
 sync
+"""
+
+STANDBY_AMP_REFRESH_SCRIPT = """\
+set -euo pipefail
+export HOME="${HOME:-/home/user}"
+export USER="${USER:-user}"
+export LOGNAME="${LOGNAME:-$USER}"
+amp_dirs="$HOME/.amp/bin:/opt/git/bin:$HOME/.local/bin:$HOME/.nix-profile/bin"
+export PATH="$amp_dirs:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+amp_bin="$(command -v amp 2>/dev/null || true)"
+[ -n "$amp_bin" ] || exit 0
+cur_ver="$("$amp_bin" --version 2>/dev/null | awk '{print $1}' || true)"
+ver_url="https://static.ampcode.com/cli/cli-version.txt"
+latest_ver="$(curl -fsSL --max-time 5 "$ver_url" 2>/dev/null || true)"
+if [ -n "$latest_ver" ] && [ "$cur_ver" != "$latest_ver" ]; then
+  "$amp_bin" update --porcelain || true
+  cat "$amp_bin" >/dev/null 2>&1 || true
+  cur_ver="$("$amp_bin" --version 2>/dev/null | awk '{print $1}' || true)"
+fi
+if [ -n "$cur_ver" ]; then
+  mkdir -p "${HOME}/.amp"
+  printf 'template %s\n' "$cur_ver" > "${HOME}/.amp/prepared-headless-release"
+fi
 """
 
 LogFn = Callable[[str], None]
@@ -191,6 +220,16 @@ def _has_cached_gateway_auth(client: SandboxClient, sandbox_id: str) -> bool:
     auth_cache = getattr(client, "_auth_cache", None)
     raw_map = getattr(auth_cache, "_auth_cache", None)
     return isinstance(raw_map, dict) and sandbox_id in raw_map
+
+
+def _can_resume_gateway_direct(client: SandboxClient, sandbox_id: str) -> bool:
+    """Return True when `client` can go straight to the gateway after `POST /resume`."""
+    if _has_cached_gateway_auth(client, sandbox_id):
+        return True
+    auth_cache = getattr(client, "_auth_cache", None)
+    return callable(getattr(auth_cache, "get_or_refresh", None)) and hasattr(
+        client, "_command_pool"
+    )
 
 
 def _await_new_sandbox_for_bootstrap(
@@ -438,6 +477,7 @@ def _handle_spawn(
     running_sandbox_id: str | None = None
     acquire_source = "unknown"
     terminated: list[Sandbox] = []
+    resume_baseline_error: str | None = None
 
     # Fast speculative wake path: when local state knows this orb is PAUSED, fire POST /resume
     # immediately on ms 0 (skipping a preceding GET /sandbox/{id}) while prefetching gateway auth!
@@ -447,10 +487,11 @@ def _handle_spawn(
         needs_reconcile = False
         log(f"Speculatively resuming paused sandbox {cached_id} for {job.orb_id}")
         _prefetch_gateway_auth_async(client, cached_id)
-        resumed = _speculative_resume_until_running(client, cached_id, deadline, log)
+        resumed = _speculative_resume_for_bootstrap(client, cached_id, deadline, log)
         if resumed is not None:
             running_sandbox_id = resumed.id
             acquire_source = "speculative-resume"
+            resume_baseline_error = resumed.error_message
             store.set_orb_sandbox(
                 job.orb_id,
                 resumed.id,
@@ -506,6 +547,7 @@ def _handle_spawn(
             if ensured is not None:
                 running_sandbox_id = ensured.id
                 acquire_source = "resume" if was_paused else "existing-running"
+                resume_baseline_error = ensured.error_message if was_paused else None
                 store.set_orb_sandbox(
                     job.orb_id,
                     ensured.id,
@@ -519,14 +561,41 @@ def _handle_spawn(
     if running_sandbox_id is not None:
         acquire_ms = int((time.monotonic() - spawn_started) * 1000)
         boot_started = time.monotonic()
-        _launch_bootstrap_when_ready(client, running_sandbox_id, job, config, deadline, log)
-        boot_ms = int((time.monotonic() - boot_started) * 1000)
-        total_ms = int((time.monotonic() - spawn_started) * 1000)
-        log(
-            f"Spawn ready for {job.orb_id} on {running_sandbox_id} via {acquire_source} "
-            f"(acquire={acquire_ms}ms, bootstrap={boot_ms}ms, total={total_ms}ms)"
-        )
-        return
+        try:
+            _launch_bootstrap_when_ready(
+                client,
+                running_sandbox_id,
+                job,
+                config,
+                deadline,
+                log,
+                retry_resume_baseline_error=(
+                    resume_baseline_error
+                    if acquire_source in ("speculative-resume", "resume")
+                    else None
+                ),
+                resuming=acquire_source in ("speculative-resume", "resume"),
+            )
+        except SandboxNotRunningError as exc:
+            if acquire_source not in ("speculative-resume", "resume"):
+                raise
+            log(
+                f"Resumed sandbox {running_sandbox_id} for {job.orb_id} could not start "
+                f"({exc}); falling back to checkpoint/image recovery"
+            )
+            store.remove_orb_sandbox(job.orb_id)
+            with contextlib.suppress(APIError):
+                dead = client.get(running_sandbox_id)
+                if dead.status in TERMINAL_STATUSES:
+                    terminated.append(dead)
+        else:
+            boot_ms = int((time.monotonic() - boot_started) * 1000)
+            total_ms = int((time.monotonic() - spawn_started) * 1000)
+            log(
+                f"Spawn ready for {job.orb_id} on {running_sandbox_id} via {acquire_source} "
+                f"(acquire={acquire_ms}ms, bootstrap={boot_ms}ms, total={total_ms}ms)"
+            )
+            return
 
     # New orb creation / standby claim loop (retries if an optimistic hot standby died while idle).
     while True:
@@ -546,6 +615,7 @@ def _handle_spawn(
             project_standby_touch_fn=project_standby_touch_fn,
         )
         acquire_ms = int((time.monotonic() - acquire_started) * 1000)
+        resuming_standby = acquire_source in ("paused-standby", "paused-project-standby")
         try:
             boot_started = time.monotonic()
             _launch_bootstrap_when_ready(
@@ -556,6 +626,7 @@ def _handle_spawn(
                 deadline,
                 log,
                 fast_fail_if_dead=optimistic_running,
+                resuming=resuming_standby,
             )
             boot_ms = int((time.monotonic() - boot_started) * 1000)
             total_ms = int((time.monotonic() - spawn_started) * 1000)
@@ -568,22 +639,22 @@ def _handle_spawn(
             )
             return
         except SandboxNotRunningError as exc:
-            if not optimistic_running:
+            if not (optimistic_running or resuming_standby):
                 raise
-            log(
-                f"Optimistic standby sandbox {sandbox_id} was no longer running ({exc}); "
-                "falling back"
-            )
+            prefix = "Optimistic standby sandbox" if optimistic_running else "Standby sandbox"
+            log(f"{prefix} {sandbox_id} was no longer running ({exc}); falling back")
             _safe_delete_sandbox(client, sandbox_id)
 
 
-def _speculative_resume_until_running(
+def _speculative_resume_for_bootstrap(
     client: SandboxClient,
     sandbox_id: str,
     deadline: float,
     log: LogFn,
 ) -> Sandbox | None:
-    """Send `POST /sandbox/{id}/resume` without a prior `GET`, handling already-RUNNING or dead."""
+    """Send `POST /sandbox/{id}/resume` without a prior `GET`, returning immediately when
+    gateway auth is already cached so bootstrap hits the HTTP/2 gateway directly instead of
+    waiting on serialized `GET /sandbox/{id}` control-plane polls."""
     try:
         accepted = client.resume(sandbox_id)
     except APIError as exc:
@@ -599,14 +670,15 @@ def _speculative_resume_until_running(
         if current.status in TERMINAL_STATUSES:
             return None
         if current.status in ("PENDING", "PROVISIONING"):
-            return _poll_until_running(client, current, deadline)
-        # Transient 409/5xx while prior pause was still settling -> standard retry loop.
+            return _await_new_sandbox_for_bootstrap(client, current, deadline)
         try:
-            return _resume_until_running(client, current, deadline, log)
-        except SandboxNotRunningError:
+            accepted = _request_resume_with_retry(client, current.id, deadline)
+        except (APIError, SandboxNotRunningError):
             return None
 
     if accepted.status == "RUNNING":
+        return accepted
+    if _can_resume_gateway_direct(client, sandbox_id):
         return accepted
     try:
         return _await_resumed_sandbox(client, sandbox_id, accepted.error_message, deadline, log)
@@ -630,7 +702,12 @@ def _ensure_existing_running(
         log(f"Resuming paused sandbox {sandbox.id} for {orb_id}")
         _prefetch_gateway_auth_async(client, sandbox.id)
         try:
-            return _resume_until_running(client, sandbox, deadline, log)
+            accepted = _request_resume_with_retry(client, sandbox.id, deadline)
+            if accepted.status == "RUNNING" or _can_resume_gateway_direct(client, sandbox.id):
+                return accepted
+            return _await_resumed_sandbox(
+                client, sandbox.id, accepted.error_message, deadline, log
+            )
         except SandboxNotRunningError as exc:
             log(
                 f"Paused sandbox {sandbox.id} could not resume ({exc}); "
@@ -639,7 +716,7 @@ def _ensure_existing_running(
             return None
     if sandbox.status in ("PENDING", "PROVISIONING"):
         log(f"Waiting for in-flight sandbox {sandbox.id} ({sandbox.status})")
-        return _poll_until_running(client, sandbox, deadline)
+        return _await_new_sandbox_for_bootstrap(client, sandbox, deadline)
     return sandbox
 
 
@@ -1015,12 +1092,17 @@ def _execute_when_gateway_ready(
     deadline: float,
     action_label: str,
     fast_fail_if_dead: bool = False,
+    resuming: bool = False,
+    retry_resume_baseline_error: str | None = None,
+    log: LogFn | None = None,
 ) -> None:
     """Run `script` as soon as the guest gateway registers, without a throwaway echo RPC."""
     started = time.monotonic()
     last_error: BaseException | None = None
     attempt = 0
     next_status_check = started + 2.5
+    retried_resume_after_node_error = False
+    baseline_error = retry_resume_baseline_error
 
     while True:
         remaining = _remaining(deadline)
@@ -1054,7 +1136,9 @@ def _execute_when_gateway_ready(
                 marker in exc_lower
                 for marker in ("unauthenticated", "401", "unauthorized", "invalid token")
             )
-            is_placement_wait = "being placed on a node" in exc_lower
+            is_placement_wait = "being placed on a node" in exc_lower or (
+                resuming and "sandbox is paused" in exc_lower
+            )
             if is_auth_err:
                 _invalidate_gateway_auth(client, sandbox_id)
 
@@ -1085,13 +1169,38 @@ def _execute_when_gateway_ready(
                                 f"{sbx.error_message or sbx.termination_reason or 'no details'}"
                             ),
                         ) from exc
+                    if (
+                        resuming
+                        and sbx.status == "PAUSED"
+                        and sbx.error_message
+                        and sbx.error_message != baseline_error
+                    ):
+                        if not retried_resume_after_node_error:
+                            retried_resume_after_node_error = True
+                            if log is not None:
+                                log(
+                                    f"Resume reported error ({sbx.error_message}); retrying once"
+                                )
+                            accepted_retry = _request_resume_with_retry(
+                                client, sandbox_id, deadline
+                            )
+                            baseline_error = accepted_retry.error_message
+                            next_status_check = time.monotonic() + 2.5
+                            continue
+                        raise RuntimeError(
+                            f"Failed to resume paused sandbox {sandbox_id}: {sbx.error_message}"
+                        ) from exc
                     if _is_waiting_for_image_build(sbx):
                         time.sleep(min(5.0, _remaining(deadline)))
                         continue
             delay = (
-                0.1
-                if is_placement_wait and (now - started) < 5.0
-                else _fast_poll_delay(now - started)
+                0.05
+                if is_placement_wait and (now - started) < 3.0
+                else (
+                    0.1
+                    if is_placement_wait and (now - started) < 8.0
+                    else _fast_poll_delay(now - started)
+                )
             )
             time.sleep(min(delay, _remaining(deadline)))
 
@@ -1108,6 +1217,8 @@ def _launch_bootstrap_when_ready(
     log: LogFn,
     *,
     fast_fail_if_dead: bool = False,
+    resuming: bool = False,
+    retry_resume_baseline_error: str | None = None,
 ) -> None:
     assert job.orb_token is not None
     envs: dict[str, str] = {"ORB_TOKEN": job.orb_token}
@@ -1123,6 +1234,9 @@ def _launch_bootstrap_when_ready(
         deadline=deadline,
         action_label="`amp orb bootstrap`",
         fast_fail_if_dead=fast_fail_if_dead,
+        resuming=resuming,
+        retry_resume_baseline_error=retry_resume_baseline_error,
+        log=log,
     )
     log(f"Started `amp orb bootstrap` in sandbox {sandbox_id}")
 

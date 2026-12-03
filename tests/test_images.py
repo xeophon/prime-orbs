@@ -222,9 +222,13 @@ def test_build_orb_image_packages_dockerfile_and_returns_prime_display_ref() -> 
             f"FROM {DEFAULT_AMP_ORB_IMAGE_X64}\n"
             "USER user\n"
             "RUN curl -fsSL https://ampcode.com/install.sh | bash \\\n"
-            "    && mkdir -p /home/user/.config/amp \\\n"
+            "    && mkdir -p /home/user/.config/amp /home/user/.amp \\\n"
             "    && ([ -f /home/user/.config/amp/settings.json ] "
-            "|| printf '{}\\n' > /home/user/.config/amp/settings.json)\n"
+            "|| printf '{}\\n' > /home/user/.config/amp/settings.json) \\\n"
+            "    && amp_ver=\"$(/home/user/.amp/bin/amp --version 2>/dev/null "
+            "| awk '{print $1}' || true)\" \\\n"
+            "    && ([ -z \"$amp_ver\" ] || printf 'template %s\\n' \"$amp_ver\" "
+            "> /home/user/.amp/prepared-headless-release)\n"
         )
 
     assert isinstance(ImageClient, type)

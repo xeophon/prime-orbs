@@ -608,7 +608,7 @@ def test_optimistic_running_rebootstrap_and_promoted_standby_adoption(tmp_path: 
     assert backend.sandboxes[seeded_ids[0]]["status"] == "PAUSED"
     assert warm_ckpt in backend.checkpoints
 
-    # 2. Memory-forked standby skips redundant full TEMPLATE_PREWARM_SCRIPT and runs `true`
+    # 2. Memory-forked standby runs lightweight CLI/marker refresh instead of full prewarm
     pool = StandbyPool(cfg, backend, img_adapter, store)  # type: ignore[arg-type]
     pool.start(run_background_worker=False)
     try:
@@ -624,7 +624,9 @@ def test_optimistic_running_rebootstrap_and_promoted_standby_adoption(tmp_path: 
         forked_standby = pool.replenish_once()
         assert forked_standby is not None
         assert backend.create_requests[-1].restore_memory is True
-        assert backend.exec_calls[execs_before]["command"] == "true"
+        from prime_orbs.dispatcher import STANDBY_AMP_REFRESH_SCRIPT
+
+        assert backend.exec_calls[execs_before]["command"] == STANDBY_AMP_REFRESH_SCRIPT
 
         # 3. Optimistic RUNNING re-spawn makes 0 GET calls, and falls back cleanly if dead
         get_calls: list[str] = []
@@ -994,4 +996,217 @@ def test_reconcile_skips_redundant_gets_and_cool_idle_pops_before_pausing(tmp_pa
         assert backend.sandboxes[sbx.id]["status"] == "PAUSED"
     finally:
         pool.close()
+
+
+def test_gateway_direct_resume_and_standby_amp_refresh_and_prepared_marker(
+    tmp_path: Path,
+) -> None:
+    """Verify:
+    - Resuming a PAUSED orb with cached gateway auth skips GET /sandbox/{id} polling and goes
+      straight to gateway execute_command, retrying transient 'sandbox is paused' / placement waits
+    - TEMPLATE_PREWARM_SCRIPT and STANDBY_AMP_REFRESH_SCRIPT write
+      `~/.amp/prepared-headless-release` with `template <version>` so
+      `amp-headless-update-binary` skips redundant `amp update`
+    - StandbyPool.refresh_standby_amp_cli_now() pops the VM out of the pool while refreshing so
+      concurrent claims cannot race a mid-update binary
+    """
+    from prime_sandboxes import APIError
+
+    from prime_orbs.config import DispatchJob
+    from prime_orbs.dispatcher import (
+        STANDBY_AMP_REFRESH_SCRIPT,
+        TEMPLATE_PREWARM_SCRIPT,
+        run_dispatch,
+    )
+
+    # 1. Verify prepared-headless-release marker is written by both prewarm and standby refresh
+    fake_home = tmp_path / "guest_home_marker"
+    fake_bin = fake_home / ".amp" / "bin"
+    fake_bin.mkdir(parents=True)
+    fake_amp = fake_bin / "amp"
+    fake_amp.write_text("#!/bin/sh\necho '0.0.1796256079-g50c8f0 (released 1h ago)'\n")
+    fake_amp.chmod(0o755)
+
+    subprocess.run(
+        ["/bin/bash", "-c", TEMPLATE_PREWARM_SCRIPT],
+        env={"HOME": str(fake_home), "PATH": "/usr/bin:/bin", "PRIME_ORB_UPDATE_AMP": "0"},
+        check=True,
+    )
+    marker = fake_home / ".amp" / "prepared-headless-release"
+    assert marker.read_text(encoding="utf-8") == "template 0.0.1796256079-g50c8f0\n"
+
+    marker.unlink()
+    subprocess.run(
+        ["/bin/bash", "-c", STANDBY_AMP_REFRESH_SCRIPT],
+        env={"HOME": str(fake_home), "PATH": "/usr/bin:/bin"},
+        check=True,
+    )
+    assert marker.read_text(encoding="utf-8") == "template 0.0.1796256079-g50c8f0\n"
+
+    # 2. Verify gateway-direct resume skips GET /sandbox/{id} when auth is cached
+    state_dir = tmp_path / "gw_resume_state"
+    backend = FakePrimeBackend()
+    img_adapter = _ImageClientAdapter(backend)
+    cfg = ProviderConfig.from_env(
+        {
+            "PRIME_ORB_STATE_DIR": str(state_dir),
+            "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+            "PRIME_ORB_STANDBY_COUNT": "0",
+        }
+    )
+
+    auth_map: dict[str, dict[str, str]] = {}
+
+    class _FakeAuthCache:
+        def __init__(self) -> None:
+            self._auth_cache = auth_map
+
+        def get_or_refresh(self, sandbox_id: str) -> dict[str, str]:
+            return auth_map.setdefault(
+                sandbox_id,
+                {
+                    "gateway_url": "https://gateway.example",
+                    "user_ns": "ns",
+                    "job_id": sandbox_id,
+                    "token": "tok",
+                },
+            )
+
+        def invalidate(self, sandbox_id: str) -> None:
+            backend.invalidate(sandbox_id)
+
+    backend._auth_cache = _FakeAuthCache()  # type: ignore[assignment]
+
+    run_dispatch(
+        DispatchJob.from_env(
+            {
+                "ORB_OPERATION": "spawn",
+                "ORB_ID": "amp-gw-resume",
+                "ORB_TOKEN": "tok-1",
+                "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+            }
+        ),
+        cfg,
+        sandbox_client=backend,  # type: ignore[arg-type]
+        image_client=img_adapter,  # type: ignore[arg-type]
+        authoritative_index=True,
+    )
+    sbx_id = SnapshotStore(state_dir).get_orb_sandbox("amp-gw-resume")
+    assert sbx_id is not None
+    auth_map[sbx_id] = {
+        "gateway_url": "https://gateway.example",
+        "user_ns": "ns",
+        "job_id": sbx_id,
+        "token": "tok",
+    }
+
+    run_dispatch(
+        DispatchJob.from_env(
+            {
+                "ORB_OPERATION": "pause",
+                "ORB_ID": "amp-gw-resume",
+                "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+            }
+        ),
+        cfg,
+        sandbox_client=backend,  # type: ignore[arg-type]
+        image_client=img_adapter,  # type: ignore[arg-type]
+        authoritative_index=True,
+    )
+
+    get_calls: list[str] = []
+    exec_attempts = 0
+    orig_get = backend.get
+    orig_exec = backend.execute_command
+
+    def tracked_get(sid: str):  # type: ignore[no-untyped-def]
+        get_calls.append(sid)
+        return orig_get(sid)
+
+    def resuming_exec(sid: str, command: str, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal exec_attempts
+        exec_attempts += 1
+        if exec_attempts == 1:
+            raise APIError(
+                "Connect RPC failed (failed_precondition): "
+                "The sandbox is paused; resume it before sending requests"
+            )
+        if exec_attempts == 2:
+            raise APIError(
+                "Connect RPC failed (unavailable): "
+                "The sandbox is being placed on a node; retry shortly"
+            )
+        backend.sandboxes[sid]["status"] = "RUNNING"
+        return orig_exec(sid, command, **kwargs)
+
+    backend.get = tracked_get  # type: ignore[method-assign]
+    backend.execute_command = resuming_exec  # type: ignore[method-assign]
+
+    run_dispatch(
+        DispatchJob.from_env(
+            {
+                "ORB_OPERATION": "spawn",
+                "ORB_ID": "amp-gw-resume",
+                "ORB_TOKEN": "tok-2",
+                "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+            }
+        ),
+        cfg,
+        sandbox_client=backend,  # type: ignore[arg-type]
+        image_client=img_adapter,  # type: ignore[arg-type]
+        authoritative_index=True,
+    )
+    assert exec_attempts == 3
+    assert get_calls == [], f"Expected 0 GET calls during gateway-direct resume, got {get_calls}"
+
+    # 3. Verify StandbyPool.refresh_standby_amp_cli_now pops the VM during refresh
+    pool_state = tmp_path / "amp_refresh_pool"
+    pool_backend = FakePrimeBackend()
+    pool_cfg = ProviderConfig.from_env(
+        {
+            "PRIME_ORB_STATE_DIR": str(pool_state),
+            "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+            "PRIME_ORB_STANDBY_COUNT": "1",
+        }
+    )
+    pool = StandbyPool(
+        pool_cfg,
+        pool_backend,  # type: ignore[arg-type]
+        _ImageClientAdapter(pool_backend),  # type: ignore[arg-type]
+        SnapshotStore(pool_state),
+    )
+    pool.start(run_background_worker=False)
+    try:
+        sbx = pool.replenish_once()
+        assert sbx is not None
+        claimed_mid_refresh: list[object] = []
+        orig_pool_exec = pool_backend.execute_command
+
+        def exec_with_concurrent_claim(sid: str, command: str, **kwargs):  # type: ignore[no-untyped-def]
+            claimed_mid_refresh.append(
+                pool.claim(
+                    "prime/xeophon/amp-orb:latest",
+                    pool_cfg.default_spec,
+                    time.monotonic() + 10.0,
+                    lambda _: None,
+                )
+            )
+            return orig_pool_exec(sid, command, **kwargs)
+
+        pool_backend.execute_command = exec_with_concurrent_claim  # type: ignore[method-assign]
+        assert pool.refresh_standby_amp_cli_now() == 1
+        assert claimed_mid_refresh == [None]
+        assert pool_backend.exec_calls[-1]["command"] == STANDBY_AMP_REFRESH_SCRIPT
+        # VM is returned to the pool as RUNNING after refresh completes
+        pool_backend.execute_command = orig_pool_exec  # type: ignore[method-assign]
+        after = pool.claim(
+            "prime/xeophon/amp-orb:latest",
+            pool_cfg.default_spec,
+            time.monotonic() + 10.0,
+            lambda _: None,
+        )
+        assert after == (sbx.id, True)
+    finally:
+        pool.close()
+
 

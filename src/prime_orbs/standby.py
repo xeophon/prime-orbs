@@ -21,6 +21,7 @@ from prime_sandboxes import (
 from .config import OrbSpec, ProviderConfig, scope_label, sdk_team_param
 from .dispatcher import (
     ORB_TEMPLATE_LABEL,
+    STANDBY_AMP_REFRESH_SCRIPT,
     TEMPLATE_PREWARM_SCRIPT,
     TERMINAL_STATUSES,
     LogFn,
@@ -30,7 +31,7 @@ from .dispatcher import (
     _prefetch_gateway_auth_async,
     _safe_delete_checkpoint,
     _safe_delete_sandbox,
-    _speculative_resume_until_running,
+    _speculative_resume_for_bootstrap,
     default_log,
     expire_stale_project_snapshots,
     project_standby_key,
@@ -153,7 +154,7 @@ class SnapshotPromoter:
                     self._client,
                     created.id,
                     TEMPLATE_PREWARM_SCRIPT,
-                    envs={"PRIME_ORB_UPDATE_AMP": "0"},
+                    envs={"PRIME_ORB_UPDATE_AMP": "1"},
                     user=self._config.orb_user,
                     deadline=deadline,
                     action_label="snapshot memory prewarm",
@@ -238,6 +239,8 @@ class StandbyPool:
         )
         self._last_snapshot_gc = 0.0
         self._last_api_keepalive = 0.0
+        self._last_amp_refresh = 0.0
+        self._amp_refresh_interval = 1800.0
 
     def start(self, *, run_background_worker: bool = True) -> None:
         resolved_image = resolve_prime_image(
@@ -293,12 +296,27 @@ class StandbyPool:
         evicted_ids: list[str] = []
         status = sandbox.status
         if status == "PAUSED" and not self._is_idle():
-            resumed = _speculative_resume_until_running(
+            _prefetch_gateway_auth_async(self._client, sandbox.id)
+            resumed = _speculative_resume_for_bootstrap(
                 self._client, sandbox.id, time.monotonic() + 120.0, self._log
             )
-            if resumed is not None and resumed.status == "RUNNING":
-                status = "RUNNING"
-                prewarm_gateway_transport(self._client, sandbox.id)
+            if resumed is not None:
+                try:
+                    _execute_when_gateway_ready(
+                        self._client,
+                        sandbox.id,
+                        "true",
+                        envs=None,
+                        user=self._config.orb_user,
+                        deadline=time.monotonic() + 120.0,
+                        action_label="adopted standby readiness probe",
+                        resuming=True,
+                        retry_resume_baseline_error=resumed.error_message,
+                        log=self._log,
+                    )
+                    status = "RUNNING"
+                except Exception:
+                    status = "PAUSED"
 
         with self._lock:
             if self._stop_event.is_set():
@@ -472,7 +490,7 @@ class StandbyPool:
 
             log(f"Waking pre-placed standby sandbox {candidate_id}")
             _prefetch_gateway_auth_async(self._client, candidate_id)
-            resumed = _speculative_resume_until_running(self._client, candidate_id, deadline, log)
+            resumed = _speculative_resume_for_bootstrap(self._client, candidate_id, deadline, log)
             if resumed is not None:
                 return resumed.id, False
             _safe_delete_sandbox(self._client, candidate_id)
@@ -632,11 +650,76 @@ class StandbyPool:
                 if st == "RUNNING"
             ]
         refreshed = 0
+        warmed_gateways: set[str] = set()
         for sbx_id in running_ids:
             with contextlib.suppress(Exception):
-                if not prewarm_gateway_transport(self._client, sbx_id):
-                    get_or_refresh(sbx_id)
+                auth = get_or_refresh(sbx_id)
+                gw = (
+                    str(auth.get("gateway_url") or "").rstrip("/")
+                    if isinstance(auth, dict)
+                    else ""
+                )
+                if gw and gw not in warmed_gateways:
+                    if prewarm_gateway_transport(self._client, sbx_id):
+                        warmed_gateways.add(gw)
                 refreshed += 1
+        return refreshed
+
+    def refresh_standby_amp_cli_now(self) -> int:
+        """Update `amp` CLI & prepared-release marker inside RUNNING standby VMs in background.
+
+        Keeps hot standbys on the latest published Amp CLI so the next thread skips the ~4-5s
+        in-guest self-update + restart cycle during `amp orb bootstrap`.
+        """
+        refreshed = 0
+        with self._lock:
+            candidates = [
+                (key, sid)
+                for key, items in self._pool.items()
+                for sid, st in items
+                if st == "RUNNING"
+            ]
+        for key, sbx_id in candidates:
+            # Pop the candidate out of the pool while updating so a concurrent claim never runs
+            # `amp orb bootstrap` against a binary mid-replacement!
+            with self._lock:
+                bucket = self._pool.get(key)
+                if not bucket:
+                    continue
+                idx = next(
+                    (i for i, (sid, st) in enumerate(bucket) if sid == sbx_id and st == "RUNNING"),
+                    None,
+                )
+                if idx is None:
+                    continue
+                bucket.pop(idx)
+            alive = False
+            try:
+                res = self._client.execute_command(
+                    sbx_id,
+                    STANDBY_AMP_REFRESH_SCRIPT,
+                    working_dir="/",
+                    timeout=60,
+                    user=self._config.orb_user,
+                )
+                alive = res.exit_code == 0
+                if alive:
+                    refreshed += 1
+            except Exception as exc:
+                self._log(f"Warning: standby Amp CLI refresh skipped for {sbx_id}: {exc}")
+                with contextlib.suppress(APIError):
+                    sbx = self._client.get(sbx_id)
+                    alive = sbx.status == "RUNNING"
+            with self._lock:
+                if alive and not self._stop_event.is_set():
+                    bucket = self._pool.setdefault(key, [])
+                    bucket.insert(0, (sbx_id, "RUNNING"))
+                    self._store.set_standby_ids(key, [sid for sid, _ in bucket])
+                else:
+                    bucket = self._pool.get(key, [])
+                    self._store.set_standby_ids(key, [sid for sid, _ in bucket])
+            if not alive:
+                _safe_delete_sandbox(self._client, sbx_id)
         return refreshed
 
     def touch_activity(self) -> None:
@@ -781,12 +864,13 @@ class StandbyPool:
             running = _await_new_sandbox_for_bootstrap(self._client, created, deadline)
             if skip_prewarm:
                 # Memory-forked standbys already have guest RAM/page cache warmed from the
-                # template or promoted snapshot; run only a tiny readiness probe to verify the
-                # guest gateway is reachable and warm the HTTP/2 connection pool.
+                # template or promoted snapshot; run a lightweight check that verifies gateway
+                # reachability, warms the HTTP/2 connection pool, and refreshes `amp` CLI +
+                # `prepared-headless-release` if a newer Amp release shipped since the checkpoint.
                 _execute_when_gateway_ready(
                     self._client,
                     running.id,
-                    "true",
+                    STANDBY_AMP_REFRESH_SCRIPT,
                     envs=None,
                     user=self._config.orb_user,
                     deadline=deadline,
@@ -797,7 +881,7 @@ class StandbyPool:
                     self._client,
                     running.id,
                     TEMPLATE_PREWARM_SCRIPT,
-                    envs={"PRIME_ORB_UPDATE_AMP": "0"},
+                    envs={"PRIME_ORB_UPDATE_AMP": "1"},
                     user=self._config.orb_user,
                     deadline=deadline,
                     action_label="standby prewarm",
@@ -864,11 +948,29 @@ class StandbyPool:
 
             key, sbx_id = picked
             _prefetch_gateway_auth_async(self._client, sbx_id)
-            resumed = _speculative_resume_until_running(
-                self._client, sbx_id, time.monotonic() + 120.0, self._log
+            resume_deadline = time.monotonic() + 120.0
+            resumed = _speculative_resume_for_bootstrap(
+                self._client, sbx_id, resume_deadline, self._log
             )
-            if resumed is not None and resumed.status == "RUNNING":
-                prewarm_gateway_transport(self._client, sbx_id)
+            ready = False
+            if resumed is not None:
+                try:
+                    _execute_when_gateway_ready(
+                        self._client,
+                        sbx_id,
+                        STANDBY_AMP_REFRESH_SCRIPT,
+                        envs=None,
+                        user=self._config.orb_user,
+                        deadline=resume_deadline,
+                        action_label="paused standby pre-warm",
+                        resuming=True,
+                        retry_resume_baseline_error=resumed.error_message,
+                        log=self._log,
+                    )
+                    ready = True
+                except Exception as exc:
+                    self._log(f"Warning: paused standby pre-warm failed for {sbx_id}: {exc}")
+            if ready:
                 with self._lock:
                     bucket = self._pool.setdefault(key, [])
                     bucket.insert(0, (sbx_id, "RUNNING"))
@@ -899,6 +1001,13 @@ class StandbyPool:
                     api_client = getattr(self._client, "client", None)
                     if api_client is not None:
                         prewarm_api_connection(api_client)
+                if (
+                    not self._stop_event.is_set()
+                    and not self._is_idle()
+                    and (now - self._last_amp_refresh) >= self._amp_refresh_interval
+                ):
+                    self._last_amp_refresh = now
+                    self.refresh_standby_amp_cli_now()
                 if not self._stop_event.is_set() and (now - self._last_snapshot_gc) >= 300.0:
                     self._last_snapshot_gc = now
                     expire_stale_project_snapshots(
