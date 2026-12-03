@@ -1210,3 +1210,181 @@ def test_gateway_direct_resume_and_standby_amp_refresh_and_prepared_marker(
         pool.close()
 
 
+def test_live_snapshot_checkpoint_and_http2(
+    tmp_path: Path,
+) -> None:
+    """Verify:
+    - Under DispatchDaemon, `pause` with `ORB_SNAPSHOT_ID` on a RUNNING CPU orb takes a live
+      filesystem checkpoint without pausing the VM (0 GETs, 0 pause, 0 resume on follow-up spawn)
+    - If no follow-up `spawn` arrives, the deferred safety timer pauses the VM automatically
+    - A normal `pause` (without `ORB_SNAPSHOT_ID`) fires `POST /pause` speculatively without a
+      preceding `GET /sandbox/{id}`
+    - `tune_api_client` enables HTTP/2 multiplexing on `APIClient` when `h2` is installed
+    """
+    from prime_sandboxes import APIClient
+
+    from prime_orbs.config import DispatchJob
+    from prime_orbs.dispatcher import run_dispatch
+    from prime_orbs.transport import tune_api_client
+
+    # 1. HTTP/2 enabled on APIClient transport
+    api = APIClient(api_key="test-key", require_auth=False)
+    try:
+        tune_api_client(api)
+        assert api.client._transport._pool._http2 is True  # type: ignore[attr-defined]
+    finally:
+        api.client.close()
+
+    # 2. Live snapshot checkpoint via DispatchDaemon: pause(ORB_SNAPSHOT_ID) -> immediate spawn
+    #    makes 0 GETs, 0 pause calls, and 0 resume calls!
+    state_dir = tmp_path / "live_snap_state"
+    sock_path = daemon_socket_path(state_dir)
+    backend = FakePrimeBackend()
+    img_adapter = _ImageClientAdapter(backend)
+    store = SnapshotStore(state_dir)
+    repo_root = Path(__file__).resolve().parents[1]
+
+    get_calls: list[str] = []
+    orig_get = backend.get
+
+    def tracked_get(sid: str):  # type: ignore[no-untyped-def]
+        get_calls.append(sid)
+        return orig_get(sid)
+
+    backend.get = tracked_get  # type: ignore[method-assign]
+
+    base_env = {
+        "PRIME_ORB_STATE_DIR": str(state_dir),
+        "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+        "PRIME_ORB_STANDBY_COUNT": "0",
+    }
+
+    def run_cli(extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(repo_root / "dispatch.py")],
+            env={
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                DAEMON_SOCKET_ENV: str(sock_path),
+                "PRIME_ORB_STATE_DIR": str(state_dir),
+                **extra,
+            },
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+
+    with DispatchDaemon(
+        sock_path,
+        base_env=base_env,
+        sandbox_client=backend,  # type: ignore[arg-type]
+        image_client=img_adapter,  # type: ignore[arg-type]
+        enable_standby_worker=False,
+    ) as daemon:
+        daemon._deferred_pause_grace_seconds = 0.25
+
+        # Initial spawn
+        p1 = run_cli({"ORB_OPERATION": "spawn", "ORB_ID": "amp-live-1", "ORB_TOKEN": "tok-1"})
+        assert p1.returncode == 0, p1.stderr
+        sbx_id = store.get_orb_sandbox("amp-live-1")
+        assert sbx_id is not None
+
+        # Mid-setup pause with ORB_SNAPSHOT_ID -> live checkpoint, VM stays RUNNING!
+        get_calls.clear()
+        p2 = run_cli(
+            {
+                "ORB_OPERATION": "pause",
+                "ORB_ID": "amp-live-1",
+                "ORB_SNAPSHOT_ID": "snap-live-1",
+            }
+        )
+        assert p2.returncode == 0, p2.stderr
+        assert "Live-checkpointed" in p2.stderr
+        assert sbx_id not in get_calls
+        assert sbx_id not in backend.pause_calls
+        assert backend.sandboxes[sbx_id]["status"] == "RUNNING"
+        assert store.get_project_snapshot("snap-live-1") is not None
+
+        # Immediate follow-up spawn hits optimistic RUNNING (0 GETs, 0 resumes) & cancels timer!
+        p3 = run_cli({"ORB_OPERATION": "spawn", "ORB_ID": "amp-live-1", "ORB_TOKEN": "tok-2"})
+        assert p3.returncode == 0, p3.stderr
+        assert "via optimistic-running" in p3.stderr
+        assert sbx_id not in get_calls
+        assert sbx_id not in backend.resume_calls
+        time.sleep(0.35)
+        # Timer was cancelled by follow-up spawn, so VM must STILL be RUNNING
+        assert sbx_id not in backend.pause_calls
+        assert backend.sandboxes[sbx_id]["status"] == "RUNNING"
+
+        # Now test the safety fallback: pause with ORB_SNAPSHOT_ID and NO follow-up spawn ->
+        # deferred safety timer pauses the VM after grace window!
+        p4 = run_cli(
+            {
+                "ORB_OPERATION": "pause",
+                "ORB_ID": "amp-live-1",
+                "ORB_SNAPSHOT_ID": "snap-live-2",
+            }
+        )
+        assert p4.returncode == 0, p4.stderr
+        assert sbx_id not in backend.pause_calls
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and backend.sandboxes[sbx_id]["status"] != "PAUSED":
+            time.sleep(0.05)
+        assert backend.sandboxes[sbx_id]["status"] == "PAUSED"
+        assert sbx_id in backend.pause_calls
+
+    # 3. Speculative normal pause (without ORB_SNAPSHOT_ID) calls pause() BEFORE any get()!
+    spec_state = tmp_path / "spec_pause_state"
+    spec_backend = FakePrimeBackend()
+    spec_cfg = ProviderConfig.from_env(
+        {
+            "PRIME_ORB_STATE_DIR": str(spec_state),
+            "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+            "PRIME_ORB_STANDBY_COUNT": "0",
+        }
+    )
+    run_dispatch(
+        DispatchJob.from_env(
+            {
+                "ORB_OPERATION": "spawn",
+                "ORB_ID": "amp-spec-pause",
+                "ORB_TOKEN": "tok-sp",
+                "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+            }
+        ),
+        spec_cfg,
+        sandbox_client=spec_backend,  # type: ignore[arg-type]
+        image_client=_ImageClientAdapter(spec_backend),  # type: ignore[arg-type]
+        authoritative_index=True,
+    )
+    call_order: list[str] = []
+    orig_spec_get = spec_backend.get
+    orig_spec_pause = spec_backend.pause
+
+    def ordered_get(sid: str):  # type: ignore[no-untyped-def]
+        call_order.append(f"get:{sid}")
+        return orig_spec_get(sid)
+
+    def ordered_pause(sid: str):  # type: ignore[no-untyped-def]
+        call_order.append(f"pause:{sid}")
+        return orig_spec_pause(sid)
+
+    spec_backend.get = ordered_get  # type: ignore[method-assign]
+    spec_backend.pause = ordered_pause  # type: ignore[method-assign]
+    run_dispatch(
+        DispatchJob.from_env(
+            {
+                "ORB_OPERATION": "pause",
+                "ORB_ID": "amp-spec-pause",
+                "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+            }
+        ),
+        spec_cfg,
+        sandbox_client=spec_backend,  # type: ignore[arg-type]
+        image_client=_ImageClientAdapter(spec_backend),  # type: ignore[arg-type]
+        authoritative_index=True,
+    )
+    assert call_order[0] == "pause:sbx_1", f"Expected pause before any get, got {call_order}"
+    assert spec_backend.sandboxes["sbx_1"]["status"] == "PAUSED"
+
+
+

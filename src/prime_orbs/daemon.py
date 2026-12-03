@@ -10,19 +10,21 @@ import socket
 import socketserver
 import sys
 import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 
 from prime_sandboxes import ImageClient, SandboxClient
 
 from .config import DispatchJob, ProviderConfig
-from .dispatcher import default_log, run_dispatch, sync_known_orbs
+from .dispatcher import _poll_until_paused, default_log, run_dispatch, sync_known_orbs
 from .standby import SnapshotPromoter, StandbyPool
-from .state import SnapshotStore
+from .state import SnapshotStore, orb_lock
 from .transport import create_tuned_clients
 
 DAEMON_SOCKET_ENV = "PRIME_ORBS_DAEMON_SOCKET"
 _FORWARDED_ENV_PREFIXES = ("ORB_", "PRIME_ORB_", "AMP_", "PRIME_", "XDG_")
+DEFERRED_PAUSE_GRACE_SECONDS = 60.0
 
 
 def daemon_socket_path(state_dir: Path) -> Path:
@@ -88,6 +90,71 @@ class DispatchDaemon:
         self._authoritative_index = False
         self._server: _ThreadingUnixStreamServer | None = None
         self._thread: threading.Thread | None = None
+        self._deferred_pause_lock = threading.Lock()
+        self._deferred_pause_timers: dict[str, tuple[int, threading.Timer]] = {}
+        self._deferred_pause_gen = 0
+        self._deferred_pause_grace_seconds = DEFERRED_PAUSE_GRACE_SECONDS
+        self._closed = False
+
+    def schedule_deferred_pause(self, orb_id: str, sandbox_id: str) -> None:
+        """Pause `sandbox_id` if no follow-up spawn arrives within the grace window."""
+        with self._deferred_pause_lock:
+            if self._closed:
+                return
+            prev = self._deferred_pause_timers.pop(orb_id, None)
+            if prev is not None:
+                prev[1].cancel()
+            self._deferred_pause_gen += 1
+            gen = self._deferred_pause_gen
+            timer = threading.Timer(
+                self._deferred_pause_grace_seconds,
+                self._run_deferred_pause,
+                args=(orb_id, sandbox_id, gen),
+            )
+            timer.daemon = True
+            timer.name = f"prime-deferred-pause-{orb_id[:16]}"
+            self._deferred_pause_timers[orb_id] = (gen, timer)
+            timer.start()
+
+    def cancel_deferred_pause(self, orb_id: str) -> None:
+        with self._deferred_pause_lock:
+            entry = self._deferred_pause_timers.pop(orb_id, None)
+        if entry is not None:
+            entry[1].cancel()
+
+    def _run_deferred_pause(self, orb_id: str, sandbox_id: str, gen: int) -> None:
+        try:
+            with orb_lock(self._base_config.state_dir, orb_id, timeout_seconds=30.0):
+                with self._deferred_pause_lock:
+                    if self._closed:
+                        return
+                    entry = self._deferred_pause_timers.get(orb_id)
+                    if entry is None or entry[0] != gen:
+                        return
+                    self._deferred_pause_timers.pop(orb_id, None)
+                cur_id, cur_state = self._store.get_orb_sandbox_with_state(orb_id)
+                if cur_id != sandbox_id or cur_state != "RUNNING":
+                    return
+                paused = self.sandbox_client.pause(sandbox_id)
+                pause_ckpt_id = getattr(paused, "checkpoint_id", None)
+                if pause_ckpt_id:
+                    self._store.set_orb_checkpoint(orb_id, pause_ckpt_id)
+                _poll_until_paused(
+                    self.sandbox_client,
+                    sandbox_id,
+                    paused.error_message,
+                    time.monotonic() + 120.0,
+                )
+                team_id = paused.team_id or self._store.get_orb_team(orb_id)
+                self._store.set_orb_sandbox(
+                    orb_id, sandbox_id, status="PAUSED", team_id=team_id
+                )
+                default_log(
+                    f"Deferred safety pause completed for {orb_id} ({sandbox_id}) "
+                    "after no follow-up spawn arrived"
+                )
+        except Exception as exc:
+            default_log(f"Warning: deferred pause skipped for {orb_id} ({sandbox_id}): {exc}")
 
     def start(self) -> None:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
@@ -180,6 +247,12 @@ class DispatchDaemon:
                         on_snapshot_saved=(
                             daemon.snapshot_promoter.submit if same_state_dir else None
                         ),
+                        on_deferred_pause=(
+                            daemon.schedule_deferred_pause if same_state_dir else None
+                        ),
+                        on_cancel_deferred_pause=(
+                            daemon.cancel_deferred_pause if same_state_dir else None
+                        ),
                     )
                     send_event({"type": "done", "exit_code": 0})
                 except Exception as exc:
@@ -205,6 +278,12 @@ class DispatchDaemon:
         self._thread.start()
 
     def close(self) -> None:
+        with self._deferred_pause_lock:
+            self._closed = True
+            pending_timers = [t for _, t in self._deferred_pause_timers.values()]
+            self._deferred_pause_timers.clear()
+        for timer in pending_timers:
+            timer.cancel()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()

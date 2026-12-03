@@ -123,6 +123,8 @@ StandbyClaimFn = Callable[[str, OrbSpec, float, LogFn], tuple[str, bool] | None]
 ProjectStandbyClaimFn = Callable[[str, OrbSpec, float, LogFn], tuple[str, bool] | None]
 ProjectStandbyTouchFn = Callable[[str, OrbSpec], None]
 SnapshotSavedFn = Callable[[str, str, OrbSpec], None]
+DeferredPauseFn = Callable[[str, str], None]
+CancelDeferredPauseFn = Callable[[str], None]
 
 
 def default_log(message: str) -> None:
@@ -415,6 +417,8 @@ def run_dispatch(
     project_standby_claim_fn: ProjectStandbyClaimFn | None = None,
     project_standby_touch_fn: ProjectStandbyTouchFn | None = None,
     on_snapshot_saved: SnapshotSavedFn | None = None,
+    on_deferred_pause: DeferredPauseFn | None = None,
+    on_cancel_deferred_pause: CancelDeferredPauseFn | None = None,
 ) -> None:
     """Execute one `spawn`, `pause`, or `delete` job against Prime Sandboxes."""
     deadline = time.monotonic() + config.dispatch_timeout_seconds
@@ -427,6 +431,8 @@ def run_dispatch(
     store = SnapshotStore(config.state_dir)
 
     with orb_lock(config.state_dir, job.orb_id, timeout_seconds=_remaining(deadline)):
+        if on_cancel_deferred_pause is not None:
+            on_cancel_deferred_pause(job.orb_id)
         if job.operation == "spawn":
             _handle_spawn(
                 job,
@@ -451,6 +457,7 @@ def run_dispatch(
                 log_fn,
                 authoritative_index=authoritative_index,
                 on_snapshot_saved=on_snapshot_saved,
+                on_deferred_pause=on_deferred_pause,
             )
         elif job.operation == "delete":
             _handle_delete(job, config, sandbox_client, store, deadline, log_fn)
@@ -1371,7 +1378,9 @@ def _record_project_snapshot_from_checkpoint(
     *,
     orb_snapshot_id: str,
     checkpoint_id: str,
-    sandbox: Sandbox,
+    sandbox: Sandbox | None,
+    snap_spec: OrbSpec | None = None,
+    effective_team: str | None = None,
     config: ProviderConfig,
     client: SandboxClient,
     store: SnapshotStore,
@@ -1379,32 +1388,40 @@ def _record_project_snapshot_from_checkpoint(
     log: LogFn,
     on_snapshot_saved: SnapshotSavedFn | None,
 ) -> None:
-    effective_team = (
-        sandbox.team_id or store.get_orb_team(sandbox.name) or config.default_spec.team_id
-    )
-    snap_spec = replace(
-        config.default_spec,
-        cpu_cores=sandbox.cpu_cores,
-        memory_gb=sandbox.memory_gb,
-        disk_size_gb=sandbox.disk_size_gb,
-        gpu_count=sandbox.gpu_count,
-        gpu_type=sandbox.gpu_type,
-        region=sandbox.region,
-        team_id=effective_team,
-    )
+    if effective_team is None:
+        effective_team = (
+            (sandbox.team_id if sandbox is not None else None)
+            or (store.get_orb_team(sandbox.name) if sandbox is not None else None)
+            or config.default_spec.team_id
+        )
+    if snap_spec is None:
+        if sandbox is not None:
+            snap_spec = replace(
+                config.default_spec,
+                cpu_cores=sandbox.cpu_cores,
+                memory_gb=sandbox.memory_gb,
+                disk_size_gb=sandbox.disk_size_gb,
+                gpu_count=sandbox.gpu_count,
+                gpu_type=sandbox.gpu_type,
+                region=sandbox.region,
+                team_id=effective_team,
+            )
+        else:
+            snap_spec = replace(config.default_spec, team_id=effective_team)
+    is_cpu = snap_spec.gpu_count == 0
     existing_ckpt, existing_mode = store.get_project_snapshot_entry(
         orb_snapshot_id, team_id=effective_team
     )
     if existing_ckpt and existing_mode != "uploading" and _get_durable_checkpoint_id(
         client, existing_ckpt
     ):
-        if existing_mode == "disk" and on_snapshot_saved is not None and sandbox.gpu_count == 0:
+        if existing_mode == "disk" and on_snapshot_saved is not None and is_cpu:
             on_snapshot_saved(orb_snapshot_id, existing_ckpt, snap_spec)
         return
 
     # Under DispatchDaemon (`on_snapshot_saved` provided), return from `pause` immediately
     # so Amp's mid-setup `pause -> spawn` cycle never stalls on object-storage upload!
-    if on_snapshot_saved is not None and sandbox.gpu_count == 0:
+    if on_snapshot_saved is not None and is_cpu:
         previous = store.set_project_snapshot(
             orb_snapshot_id, checkpoint_id, mode="uploading", team_id=effective_team
         )
@@ -1432,6 +1449,67 @@ def _record_project_snapshot_from_checkpoint(
     log(f"Saved project snapshot {orb_snapshot_id} -> checkpoint {durable.id}")
 
 
+def _try_live_snapshot_checkpoint(
+    *,
+    job: DispatchJob,
+    config: ProviderConfig,
+    client: SandboxClient,
+    store: SnapshotStore,
+    sandbox_id: str,
+    effective_team: str | None,
+    deadline: float,
+    log: LogFn,
+    on_snapshot_saved: SnapshotSavedFn,
+    on_deferred_pause: DeferredPauseFn,
+) -> bool:
+    """Save `ORB_SNAPSHOT_ID` via a live filesystem checkpoint without pausing the VM.
+
+    Amp only passes `ORB_SNAPSHOT_ID` on `pause` mid-setup, immediately followed by `spawn`
+    for the same orb. Keeping the VM `RUNNING` eliminates the full pause -> resume cycle
+    (~3.5-4s) so the follow-up `spawn` hits the 0-GET optimistic RUNNING fast path; a deferred
+    safety timer pauses the VM if no follow-up `spawn` arrives.
+    """
+    assert job.orb_snapshot_id is not None
+    with contextlib.suppress(Exception):
+        client.execute_command(
+            sandbox_id,
+            "sync",
+            working_dir="/",
+            timeout=5,
+            user=config.orb_user,
+        )
+    try:
+        ckpt = client.checkpoint(sandbox_id, ttl_seconds=config.snapshot_ttl_seconds)
+    except APIError as exc:
+        log(
+            f"Live snapshot checkpoint failed for {sandbox_id} ({exc}); "
+            "falling back to pause"
+        )
+        return False
+
+    snap_spec = replace(config.default_spec, team_id=effective_team)
+    store.set_orb_sandbox(job.orb_id, sandbox_id, status="RUNNING", team_id=effective_team)
+    _record_project_snapshot_from_checkpoint(
+        orb_snapshot_id=job.orb_snapshot_id,
+        checkpoint_id=ckpt.id,
+        sandbox=None,
+        snap_spec=snap_spec,
+        effective_team=effective_team,
+        config=config,
+        client=client,
+        store=store,
+        deadline=deadline,
+        log=log,
+        on_snapshot_saved=on_snapshot_saved,
+    )
+    on_deferred_pause(job.orb_id, sandbox_id)
+    log(
+        f"Live-checkpointed {sandbox_id} ({ckpt.id}) for snapshot {job.orb_snapshot_id}; "
+        "keeping VM running for immediate follow-up spawn"
+    )
+    return True
+
+
 def _handle_pause(
     job: DispatchJob,
     config: ProviderConfig,
@@ -1442,7 +1520,67 @@ def _handle_pause(
     *,
     authoritative_index: bool = False,
     on_snapshot_saved: SnapshotSavedFn | None = None,
+    on_deferred_pause: DeferredPauseFn | None = None,
 ) -> None:
+    want_snapshot = bool(config.snapshots_enabled and job.orb_snapshot_id)
+    cached_id, cached_state = store.get_orb_sandbox_with_state(job.orb_id)
+    cached_team = store.get_orb_team(job.orb_id) or config.default_spec.team_id
+
+    # Fast live-snapshot path under DispatchDaemon: skip GET /sandbox/{id} and skip pausing/resuming
+    # the VM during Amp's mid-setup `pause(ORB_SNAPSHOT_ID) -> spawn` cycle!
+    if (
+        cached_id
+        and cached_state == "RUNNING"
+        and want_snapshot
+        and job.orb_snapshot_id
+        and on_snapshot_saved is not None
+        and on_deferred_pause is not None
+        and config.default_spec.gpu_count == 0
+    ):
+        if _try_live_snapshot_checkpoint(
+            job=job,
+            config=config,
+            client=client,
+            store=store,
+            sandbox_id=cached_id,
+            effective_team=cached_team,
+            deadline=deadline,
+            log=log,
+            on_snapshot_saved=on_snapshot_saved,
+            on_deferred_pause=on_deferred_pause,
+        ):
+            return
+
+    # Speculative pause fast path: when local state knows the orb is RUNNING and this is a normal
+    # pause (no snapshot), fire POST /pause directly without a preceding GET /sandbox/{id}.
+    if (
+        cached_id
+        and cached_state == "RUNNING"
+        and not want_snapshot
+        and config.default_spec.gpu_count == 0
+    ):
+        try:
+            paused = client.pause(cached_id)
+        except APIError as exc:
+            if not _is_pause_unsupported_error(exc):
+                log(f"Speculative pause for {cached_id} returned {exc}; reconciling status")
+            else:
+                log(
+                    f"VM pause unsupported for sandbox {cached_id} ({exc}); "
+                    "reconciling for filesystem checkpoint + delete"
+                )
+        else:
+            pause_ckpt_id = getattr(paused, "checkpoint_id", None)
+            if pause_ckpt_id:
+                store.set_orb_checkpoint(job.orb_id, pause_ckpt_id)
+            _poll_until_paused(client, cached_id, paused.error_message, deadline)
+            effective_team = paused.team_id or cached_team
+            store.set_orb_sandbox(
+                job.orb_id, cached_id, status="PAUSED", team_id=effective_team
+            )
+            log(f"Paused sandbox {cached_id} for {job.orb_id}")
+            return
+
     sandbox, _ = _resolve_existing_orb_sandbox(
         client,
         store,
@@ -1457,8 +1595,6 @@ def _handle_pause(
 
     if sandbox.status in ("PENDING", "PROVISIONING"):
         sandbox = _poll_until_running(client, sandbox, deadline)
-
-    want_snapshot = bool(config.snapshots_enabled and job.orb_snapshot_id)
 
     effective_team = (
         sandbox.team_id or store.get_orb_team(job.orb_id) or config.default_spec.team_id

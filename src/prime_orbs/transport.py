@@ -54,8 +54,17 @@ class _ExplicitScopeConfigProxy:
         return getattr(self._inner, name)
 
 
+def _supports_http2() -> bool:
+    try:
+        import h2  # noqa: F401
+
+        return True
+    except ImportError:  # pragma: no cover
+        return False
+
+
 def tune_api_client(api_client: APIClient) -> APIClient:
-    """Replace `APIClient.client` (default 5s keepalive) with a 300s TCP-keepalive pool."""
+    """Replace `APIClient.client` (default 5s keepalive) with a 300s HTTP/2 TCP-keepalive pool."""
     if not isinstance(getattr(api_client, "config", None), _ExplicitScopeConfigProxy):
         api_client.config = _ExplicitScopeConfigProxy(api_client.config)  # type: ignore[assignment]
     old_http = getattr(api_client, "client", None)
@@ -65,16 +74,19 @@ def tune_api_client(api_client: APIClient) -> APIClient:
     headers = dict(old_http.headers)
     timeout = old_http.timeout
     old_http.close()
+    use_http2 = _supports_http2()
     limits = httpx.Limits(
         max_connections=64,
         max_keepalive_connections=32,
         keepalive_expiry=API_KEEPALIVE_EXPIRY_SECONDS,
     )
     transport = httpx.HTTPTransport(
+        http2=use_http2,
         limits=limits,
         socket_options=_tcp_keepalive_socket_options(),
     )
     api_client.client = httpx.Client(
+        http2=use_http2,
         headers=headers,
         follow_redirects=True,
         timeout=timeout,
