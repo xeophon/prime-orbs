@@ -24,6 +24,9 @@ DEFAULT_DISPATCH_TIMEOUT_SECONDS = 270.0
 DEFAULT_STANDBY_COUNT = 1
 DEFAULT_STANDBY_HOT_SECONDS = 1800.0
 DEFAULT_MAX_PROJECT_STANDBYS = 2
+DEFAULT_PLACEMENT_CANDIDATES = 4
+# US sandboxes measure ~30-55ms HTTP/2 origin RTT to ampcode.com/actors vs ~120-200ms in EU/APAC.
+DEFAULT_TARGET_RTT_MS = 85.0
 
 OrbOperation = Literal["spawn", "pause", "delete"]
 OrbArch = Literal["amd64", "arm64"]
@@ -171,6 +174,8 @@ class ProviderConfig:
     standby_count: int = DEFAULT_STANDBY_COUNT
     standby_hot_seconds: float = DEFAULT_STANDBY_HOT_SECONDS
     max_project_standbys: int = DEFAULT_MAX_PROJECT_STANDBYS
+    placement_candidates: int = DEFAULT_PLACEMENT_CANDIDATES
+    target_rtt_ms: float = DEFAULT_TARGET_RTT_MS
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> ProviderConfig:
@@ -265,6 +270,16 @@ class ProviderConfig:
         if max_project_standbys < 0:
             raise ValueError("PRIME_ORB_MAX_PROJECT_STANDBYS must be >= 0")
 
+        placement_candidates = _parse_int(
+            env, "PRIME_ORB_PLACEMENT_CANDIDATES", DEFAULT_PLACEMENT_CANDIDATES
+        )
+        if placement_candidates < 1:
+            raise ValueError("PRIME_ORB_PLACEMENT_CANDIDATES must be >= 1")
+
+        target_rtt_ms = _parse_float(env, "PRIME_ORB_TARGET_RTT_MS", DEFAULT_TARGET_RTT_MS)
+        if target_rtt_ms <= 0:
+            raise ValueError("PRIME_ORB_TARGET_RTT_MS must be > 0")
+
         return cls(
             default_spec=default_spec,
             orb_types=orb_types,
@@ -279,6 +294,8 @@ class ProviderConfig:
             standby_count=standby_count,
             standby_hot_seconds=standby_hot_seconds,
             max_project_standbys=max_project_standbys,
+            placement_candidates=placement_candidates,
+            target_rtt_ms=target_rtt_ms,
         )
 
     def with_job_overrides(self, overrides: Mapping[str, str]) -> ProviderConfig:

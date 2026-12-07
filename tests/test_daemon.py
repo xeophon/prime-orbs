@@ -1598,4 +1598,218 @@ def test_standby_tunnel_keepalive_skip_next_update_and_reconcile_safety(
     assert ORB_STANDBY_LABEL and standby_key_label(tmpl_key)
 
 
+def test_latency_aware_hedged_standby_placement_rollover_and_burst_quota(
+    tmp_path: Path,
+) -> None:
+    """Verify:
+    - Standalone `build_warm_template` (without `keep_standby_label`) boots 1 VM without hedging
+    - Live standby replenishment (both memory-forked base/project standbys and adopted templates)
+      completes in 1 VM + 1 RPC on a low-RTT US hit, and hedges `N - 1` parallel candidates when
+      initial placement exceeds `target_rtt_ms`, keeping the lowest-RTT VM and deleting all losers
+    - Outdated standbys (`restoredFromCheckpointId != expected`) are drained on reconcile & rollover
+    - `PRIME_ORB_STANDBY_COUNT > 1` scales the MRU active project snapshot standby quota to match
+    """
+    from prime_sandboxes import CommandResponse
+
+    from prime_orbs.dispatcher import (
+        ACTOR_RTT_PROBE_SCRIPT,
+        STANDBY_AMP_REFRESH_SCRIPT,
+        TEMPLATE_PREWARM_SCRIPT,
+        build_warm_template,
+        snapshot_memory_mode,
+        warm_template_key,
+    )
+    from prime_orbs.standby import standby_key_label
+
+    # 1. Standalone build_warm_template creates 1 VM (checkpoints are region-agnostic)
+    s1_dir = tmp_path / "standalone_tmpl"
+    b1 = FakePrimeBackend()
+    cfg1 = ProviderConfig.from_env(
+        {
+            "PRIME_ORB_STATE_DIR": str(s1_dir),
+            "PRIME_ORB_PLACEMENT_CANDIDATES": "4",
+            "PRIME_ORB_TARGET_RTT_MS": "85",
+        }
+    )
+    _, warm_ckpt1 = build_warm_template(
+        cfg1,
+        sandbox_client=b1,  # type: ignore[arg-type]
+        image_client=_ImageClientAdapter(b1),  # type: ignore[arg-type]
+        update_amp_cli=False,
+    )
+    assert len(b1.create_requests) == 1
+    assert "PRIME_ORB_ABORT_ABOVE_RTT_MS" not in b1.exec_calls[0]["env"]
+
+    # 2. Memory-forked standby hedging:
+    #    - First replenish hits 176.5ms (Tokyo) -> races 3 parallel forks [164.0, 35.4, 119.8] ->
+    #      selects 35.4ms US VM and terminates all 3 losers
+    #    - Next replenish hits 38.0ms (US) on first try -> 1 VM, 1 RPC!
+    s2_dir = tmp_path / "hedged_standby"
+    b2 = FakePrimeBackend()
+    orig_b2_exec = b2.execute_command
+    store2 = SnapshotStore(s2_dir)
+    cfg2 = ProviderConfig.from_env(
+        {
+            "PRIME_ORB_STATE_DIR": str(s2_dir),
+            "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+            "PRIME_ORB_STANDBY_COUNT": "1",
+            "PRIME_ORB_PLACEMENT_CANDIDATES": "4",
+            "PRIME_ORB_TARGET_RTT_MS": "85",
+        }
+    )
+    tmpl_key2 = warm_template_key("prime/xeophon/amp-orb:latest", cfg2.default_spec)
+    b2.checkpoints["ckpt_warm_base"] = {
+        "id": "ckpt_warm_base",
+        "sandbox_id": "sbx_tmpl",
+        "team_id": None,
+        "state": "DURABLE",
+        "depth": 1,
+        "docker_image": "prime/xeophon/amp-orb:latest",
+        "created_at": "2026-12-07T00:00:00Z",
+    }
+    store2.set_warm_template(tmpl_key2, "ckpt_warm_base")
+
+    rtts_by_sbx = {
+        "sbx_1": 176.5,  # Tokyo initial fork -> aborts
+        "sbx_2": 164.0,  # Osaka
+        "sbx_3": 35.4,   # US (Chicago) -> winner!
+        "sbx_4": 119.8,  # London
+        "sbx_5": 38.0,   # Next replenish hits US immediately -> 1 VM!
+    }
+
+    def hedged_exec(sid: str, command: str, **kwargs):  # type: ignore[no-untyped-def]
+        orig_b2_exec(sid, command, **kwargs)
+        env = kwargs.get("env") or {}
+        rtt = rtts_by_sbx.get(sid, 35.0)
+        if (
+            command in (STANDBY_AMP_REFRESH_SCRIPT, TEMPLATE_PREWARM_SCRIPT)
+            and "PRIME_ORB_ABORT_ABOVE_RTT_MS" in env
+        ):
+            lim = float(env["PRIME_ORB_ABORT_ABOVE_RTT_MS"])
+            if rtt > lim:
+                return CommandResponse(
+                    stdout=f"AMP_ACTOR_RTT_ABORT_MS={rtt}\n", stderr="", exit_code=0
+                )
+            return CommandResponse(stdout=f"AMP_ACTOR_RTT_MS={rtt}\n", stderr="", exit_code=0)
+        if command == ACTOR_RTT_PROBE_SCRIPT:
+            return CommandResponse(
+                stdout=f"AMP_RTT_SAMPLE 0.020 {0.020 + rtt / 1000.0:.6f}\n",
+                stderr="",
+                exit_code=0,
+            )
+        return CommandResponse(stdout="", stderr="", exit_code=0)
+
+    b2.execute_command = hedged_exec  # type: ignore[method-assign]
+    pool2 = StandbyPool(cfg2, b2, _ImageClientAdapter(b2), store2)  # type: ignore[arg-type]
+    pool2.start(run_background_worker=False)
+    try:
+        sbx_won = pool2.replenish_once()
+        assert sbx_won is not None and sbx_won.id == "sbx_3"
+        # 1 initial + 3 parallel hedged forks = 4 total creates
+        assert len(b2.create_requests) == 4
+        assert all(req.restore_memory is True for req in b2.create_requests)
+        assert b2.sandboxes["sbx_3"]["status"] == "RUNNING"
+        for loser in ("sbx_1", "sbx_2", "sbx_4"):
+            assert b2.sandboxes[loser]["status"] == "TERMINATED"
+
+        # 3. Reconcile & rollover drain outdated standbys when warm_template checkpoint updates
+        b2.sandboxes["sbx_3"]["advancedConfigs"] = {"restoredFromCheckpointId": "ckpt_warm_base"}
+        b2.checkpoints["ckpt_newer"] = {
+            **b2.checkpoints["ckpt_warm_base"],
+            "id": "ckpt_newer",
+        }
+        store2.set_warm_template(tmpl_key2, "ckpt_newer")
+        pool2.reconcile()
+        assert b2.sandboxes["sbx_3"]["status"] == "TERMINATED"
+
+        creates_before = len(b2.create_requests)
+        sbx_fast = pool2.replenish_once()
+        assert sbx_fast is not None and sbx_fast.id == "sbx_5"
+        # sbx_5 hit 38.0ms <= 85ms -> only 1 VM created!
+        assert len(b2.create_requests) == creates_before + 1
+
+        b2.checkpoints["ckpt_v3"] = {**b2.checkpoints["ckpt_warm_base"], "id": "ckpt_v3"}
+        store2.set_warm_template(tmpl_key2, "ckpt_v3")
+        assert pool2.roll_outdated_standbys_now() == 1
+        assert b2.sandboxes["sbx_5"]["status"] == "TERMINATED"
+    finally:
+        pool2.close()
+
+    # 4. MRU project standby burst quota scales with PRIME_ORB_STANDBY_COUNT=2, and graceful
+    #    fallback picks global minimum (118.4ms EU over 182ms APAC) when all exceed 85ms
+    s3_dir = tmp_path / "burst_and_fallback"
+    b3 = FakePrimeBackend()
+    orig_b3_exec = b3.execute_command
+    store3 = SnapshotStore(s3_dir)
+    cfg3 = ProviderConfig.from_env(
+        {
+            "PRIME_ORB_STATE_DIR": str(s3_dir),
+            "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+            "PRIME_ORB_STANDBY_COUNT": "2",
+            "PRIME_ORB_MAX_PROJECT_STANDBYS": "2",
+            "PRIME_ORB_PLACEMENT_CANDIDATES": "3",
+            "PRIME_ORB_TARGET_RTT_MS": "85",
+        }
+    )
+    b3.checkpoints["ckpt_proj"] = {
+        "id": "ckpt_proj",
+        "sandbox_id": "sbx_p0",
+        "team_id": None,
+        "state": "DURABLE",
+        "depth": 1,
+        "docker_image": "prime/xeophon/amp-orb:latest",
+        "created_at": "2026-12-07T00:00:00Z",
+    }
+    store3.set_project_snapshot(
+        "snap-old", "ckpt_proj", mode=snapshot_memory_mode(cfg3.default_spec)
+    )
+    store3.set_project_snapshot(
+        "snap-mru", "ckpt_proj", mode=snapshot_memory_mode(cfg3.default_spec)
+    )
+
+    fallback_rtts = {"sbx_1": 182.0, "sbx_2": 118.4, "sbx_3": 165.0}
+
+    def fallback_exec(sid: str, command: str, **kwargs):  # type: ignore[no-untyped-def]
+        orig_b3_exec(sid, command, **kwargs)
+        env = kwargs.get("env") or {}
+        rtt = fallback_rtts.get(sid, 40.0)
+        if command == STANDBY_AMP_REFRESH_SCRIPT and "PRIME_ORB_ABORT_ABOVE_RTT_MS" in env:
+            if rtt > float(env["PRIME_ORB_ABORT_ABOVE_RTT_MS"]):
+                return CommandResponse(
+                    stdout=f"AMP_ACTOR_RTT_ABORT_MS={rtt}\n", stderr="", exit_code=0
+                )
+            return CommandResponse(stdout=f"AMP_ACTOR_RTT_MS={rtt}\n", stderr="", exit_code=0)
+        if command == ACTOR_RTT_PROBE_SCRIPT:
+            return CommandResponse(
+                stdout=f"AMP_RTT_SAMPLE 0.010 {0.010 + rtt / 1000.0:.6f}\n",
+                stderr="",
+                exit_code=0,
+            )
+        return CommandResponse(stdout="", stderr="", exit_code=0)
+
+    b3.execute_command = fallback_exec  # type: ignore[method-assign]
+    pool3 = StandbyPool(cfg3, b3, _ImageClientAdapter(b3), store3)  # type: ignore[arg-type]
+    pool3.start(run_background_worker=False)
+    try:
+        pool3.register_project_snapshot("snap-old", cfg3.default_spec)
+        pool3.register_project_snapshot("snap-mru", cfg3.default_spec)
+
+        # First MRU standby: all 3 > 85ms -> picks global min sbx_2 (118.4ms) and deletes sbx_1/3
+        mru_1 = pool3.replenish_once()
+        assert mru_1 is not None and mru_1.id == "sbx_2"
+        assert b3.sandboxes["sbx_1"]["status"] == "TERMINATED"
+        assert b3.sandboxes["sbx_3"]["status"] == "TERMINATED"
+
+        # Second MRU standby (burst quota = 2 for snap-mru!)
+        mru_2 = pool3.replenish_once()
+        assert mru_2 is not None and mru_2.id != mru_1.id
+
+        # Older LRU project (snap-old) gets quota = 1
+        old_1 = pool3.replenish_once()
+        assert old_1 is not None
+        assert standby_key_label(tmpl_key2) and warm_ckpt1
+    finally:
+        pool3.close()
+
+
 

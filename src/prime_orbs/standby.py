@@ -25,10 +25,10 @@ from .dispatcher import (
     TEMPLATE_PREWARM_SCRIPT,
     TERMINAL_STATUSES,
     LogFn,
-    _await_new_sandbox_for_bootstrap,
     _execute_when_gateway_ready,
     _poll_until_paused,
     _prefetch_gateway_auth_async,
+    _prepare_low_rtt_sandbox,
     _safe_delete_checkpoint,
     _safe_delete_sandbox,
     _speculative_resume_for_bootstrap,
@@ -48,6 +48,20 @@ ORB_STANDBY_LABEL = "amp-orb-standby"
 def standby_key_label(key: str) -> str:
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     return f"amp-orb-standby-key:{digest}"
+
+
+def _extract_restored_checkpoint_id(sandbox: Sandbox) -> str | None:
+    """Return `restoredFromCheckpointId` from `Sandbox.advanced_configs` when present."""
+    adv = getattr(sandbox, "advanced_configs", None)
+    if adv is None:
+        return None
+    raw = getattr(adv, "model_extra", None)
+    if not isinstance(raw, dict):
+        raw = adv if isinstance(adv, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    ckpt = raw.get("restoredFromCheckpointId")
+    return str(ckpt).strip() if ckpt else None
 
 
 class SnapshotPromoter:
@@ -175,7 +189,10 @@ class SnapshotPromoter:
                 self._inflight.discard(orb_snapshot_id)
 
     def _promote_body(
-        self, orb_snapshot_id: str, disk_checkpoint_id: str, spec: OrbSpec
+        self,
+        orb_snapshot_id: str,
+        disk_checkpoint_id: str,
+        spec: OrbSpec,
     ) -> str | None:
         current_ckpt, current_mode = self._store.get_project_snapshot_entry(
             orb_snapshot_id, team_id=spec.team_id
@@ -188,7 +205,7 @@ class SnapshotPromoter:
 
         deadline = time.monotonic() + 300.0
 
-        # Step 1: Ensure the source pause checkpoint is DURABLE (off the thread's pause path!).
+        # Step 1: Ensure the source disk checkpoint is DURABLE (off the thread's pause path!).
         durable_disk = self._client.wait_for_checkpoint(
             disk_checkpoint_id, timeout_seconds=max(10.0, deadline - time.monotonic())
         )
@@ -197,16 +214,13 @@ class SnapshotPromoter:
             orb_snapshot_id, disk_checkpoint_id, mode="disk", team_id=spec.team_id
         )
 
-        # Step 2: Boot a clean VM from that disk checkpoint, warm `amp` in RAM, and pause it.
-        # When the standby pool wants a standby for this project snapshot, label and size it as
-        # a reusable standby VM so it can be adopted directly (skipping a second VM boot!).
+        # Step 2: Boot a clean VM from that disk checkpoint, warm `amp` in RAM, and pause.
+        # When the standby pool wants a standby for this project snapshot, label, size, and
+        # hedge-place it on a low-RTT node so it can be adopted directly!
         adoptable = self._on_standby_ready is not None
         proj_key = project_standby_key(orb_snapshot_id, spec)
-        temp_name = (
-            f"amp-proj-standby-{int(time.time())}"
-            if adoptable
-            else f"amp-snap-warm-{int(time.time())}"
-        )
+        ts = int(time.time())
+        base_name = f"amp-proj-standby-{ts}" if adoptable else f"amp-snap-warm-{ts}"
         vm_labels = (
             [ORB_STANDBY_LABEL, standby_key_label(proj_key)]
             if adoptable
@@ -216,9 +230,11 @@ class SnapshotPromoter:
             f"Promoting project snapshot {orb_snapshot_id} ({disk_checkpoint_id}, "
             f"scope={scope_label(spec.team_id)}) to a bootable memory checkpoint ..."
         )
-        created = self._client.create(
-            CreateSandboxRequest(
-                name=temp_name,
+
+        def _make_promo_req(idx: int) -> CreateSandboxRequest:
+            suffix = "" if idx == 0 else f"-{idx}"
+            return CreateSandboxRequest(
+                name=f"{base_name}{suffix}",
                 checkpoint_id=disk_checkpoint_id,
                 cpu_cores=spec.cpu_cores,
                 memory_gb=spec.memory_gb,
@@ -230,19 +246,20 @@ class SnapshotPromoter:
                 network_denylist=spec.network_denylist if adoptable else None,
                 labels=vm_labels,
             )
+
+        created, _ = _prepare_low_rtt_sandbox(
+            self._client,
+            _make_promo_req,
+            config=self._config,
+            script=TEMPLATE_PREWARM_SCRIPT,
+            base_envs={"PRIME_ORB_UPDATE_AMP": "1"},
+            enable_hedging=adoptable,
+            deadline=deadline,
+            action_label="snapshot memory prewarm",
+            log=self._log,
         )
         adopted = False
         try:
-            _await_new_sandbox_for_bootstrap(self._client, created, deadline)
-            _execute_when_gateway_ready(
-                self._client,
-                created.id,
-                TEMPLATE_PREWARM_SCRIPT,
-                envs={"PRIME_ORB_UPDATE_AMP": "1"},
-                user=self._config.orb_user,
-                deadline=deadline,
-                action_label="snapshot memory prewarm",
-            )
             paused = self._client.pause(created.id)
             _poll_until_paused(self._client, created.id, paused.error_message, deadline)
             durable = self._client.wait_for_checkpoint(
@@ -305,6 +322,7 @@ class StandbyPool:
         self._stop_event = threading.Event()
         # bucket_key -> list[(sandbox_id, status)] where status is "RUNNING" or "PAUSED"
         self._pool: dict[str, list[tuple[str, str]]] = {}
+        self._standby_checkpoints: dict[str, str] = {}
         self._creating_count: dict[str, int] = {}
         # LRU of active project snapshots: bucket_key -> (orb_snapshot_id, OrbSpec)
         self._project_targets: OrderedDict[str, tuple[str, OrbSpec]] = OrderedDict()
@@ -358,8 +376,18 @@ class StandbyPool:
             self._log(f"Draining LRU-evicted project standby sandbox {sbx_id}")
             _safe_delete_sandbox(self._client, sbx_id)
 
+    def _project_quota_unlocked(self, proj_key: str) -> int:
+        if self._max_project_standbys <= 0 or self._target_count <= 0:
+            return 0
+        if self._project_targets and proj_key == next(reversed(self._project_targets)):
+            return max(1, self._target_count)
+        return 1
+
     def adopt_project_standby(
-        self, orb_snapshot_id: str, spec: OrbSpec, sandbox: Sandbox
+        self,
+        orb_snapshot_id: str,
+        spec: OrbSpec,
+        sandbox: Sandbox,
     ) -> bool:
         """Adopt a freshly promoted PAUSED/RUNNING VM directly into the project standby bucket.
 
@@ -373,6 +401,9 @@ class StandbyPool:
             return False
 
         key = project_standby_key(orb_snapshot_id, spec)
+        ckpt_id, _ = self._store.get_project_snapshot_entry(
+            orb_snapshot_id, team_id=spec.team_id
+        )
         evicted_ids: list[str] = []
         status = sandbox.status
         if status == "PAUSED" and not self._is_idle():
@@ -407,17 +438,21 @@ class StandbyPool:
             while len(self._project_targets) > self._max_project_standbys:
                 evicted_key, _ = self._project_targets.popitem(last=False)
                 for sbx_id, _ in self._pool.pop(evicted_key, ()):
+                    self._standby_checkpoints.pop(sbx_id, None)
                     evicted_ids.append(sbx_id)
                 self._store.set_standby_ids(evicted_key, [])
 
             bucket = self._pool.setdefault(key, [])
-            if any(sid == sandbox.id for sid, _ in bucket) or len(bucket) >= 1:
+            quota = self._project_quota_unlocked(key)
+            if any(sid == sandbox.id for sid, _ in bucket) or len(bucket) >= quota:
                 adopted = False
             else:
                 if status == "RUNNING":
                     bucket.insert(0, (sandbox.id, "RUNNING"))
                 else:
                     bucket.append((sandbox.id, "PAUSED"))
+                if ckpt_id:
+                    self._standby_checkpoints[sandbox.id] = ckpt_id
                 self._store.set_standby_ids(key, [sid for sid, _ in bucket])
                 adopted = True
             self._wake_event.set()
@@ -478,11 +513,20 @@ class StandbyPool:
                         discovered_by_id[sbx.id] = sbx
 
         allowed_quotas: dict[str, int] = {}
+        expected_ckpt_by_key: dict[str, str | None] = {}
         if self._target_count > 0 and self._default_key:
             allowed_quotas[self._default_key] = self._target_count
+            expected_ckpt_by_key[self._default_key] = (
+                self._store.get_warm_template(self._default_key)
+                if self._config.warm_template_enabled
+                else None
+            )
         if self._max_project_standbys > 0:
-            for proj_key in self._project_targets:
-                allowed_quotas[proj_key] = 1
+            for proj_key, (snap_id, spec) in self._project_targets.items():
+                allowed_quotas[proj_key] = self._project_quota_unlocked(proj_key)
+                expected_ckpt_by_key[proj_key] = self._store.get_project_snapshot(
+                    snap_id, team_id=spec.team_id
+                )
 
         label_to_key = {standby_key_label(k): k for k in allowed_quotas}
         grouped: dict[str, list[Sandbox]] = {k: [] for k in allowed_quotas}
@@ -503,6 +547,22 @@ class StandbyPool:
                         f"Skipping active claimed orb sandbox {sbx.id} during standby reconcile"
                     )
                     continue
+            restored_ckpt = _extract_restored_checkpoint_id(sbx)
+            expected_ckpt = (
+                expected_ckpt_by_key.get(matched_key) if matched_key is not None else None
+            )
+            if (
+                matched_key is not None
+                and expected_ckpt
+                and restored_ckpt
+                and restored_ckpt != expected_ckpt
+            ):
+                self._log(
+                    f"Draining outdated standby sandbox {sbx.id} "
+                    f"(checkpoint {restored_ckpt} != {expected_ckpt})"
+                )
+                to_delete.append(sbx.id)
+                continue
             if (
                 matched_key is not None
                 and sbx.status in ("RUNNING", "PAUSED")
@@ -514,12 +574,18 @@ class StandbyPool:
 
         with self._lock:
             self._pool.clear()
+            self._standby_checkpoints.clear()
             for old_key in set(persisted) - set(allowed_quotas):
                 self._store.set_standby_ids(old_key, [])
             for key, items in grouped.items():
                 items.sort(key=lambda s: 0 if s.status == "RUNNING" else 1)
                 if items:
                     self._pool[key] = [(s.id, s.status) for s in items]
+                exp_ckpt = expected_ckpt_by_key.get(key)
+                for s in items:
+                    rc = _extract_restored_checkpoint_id(s) or exp_ckpt
+                    if rc:
+                        self._standby_checkpoints[s.id] = rc
                 self._store.set_standby_ids(key, [s.id for s in items])
             running_reconciled = [
                 sid
@@ -571,6 +637,7 @@ class StandbyPool:
                     self._wake_event.set()
                     return None
                 candidate_id, known_status = bucket.pop(0)
+                self._standby_checkpoints.pop(candidate_id, None)
                 self._store.set_standby_ids(key, [sid for sid, _ in bucket])
                 self._wake_event.set()
 
@@ -653,8 +720,9 @@ class StandbyPool:
                     )
                     if not ckpt_id or mode == "uploading":
                         continue
+                    quota = self._project_quota_unlocked(proj_key)
                     cur = len(self._pool.get(proj_key, ())) + self._creating_count.get(proj_key, 0)
-                    if cur < 1:
+                    if cur < quota:
                         self._creating_count[proj_key] = (
                             self._creating_count.get(proj_key, 0) + 1
                         )
@@ -872,44 +940,20 @@ class StandbyPool:
         if spec.gpu_count > 0:
             return None
         deadline = time.monotonic() + 240.0
-        name = f"amp-orb-standby-{int(time.time())}"
+        ts = int(time.time())
+        name = f"amp-orb-standby-{ts}"
         labels = [ORB_STANDBY_LABEL, standby_key_label(key)]
         warm_ckpt = (
             self._store.get_warm_template(key) if self._config.warm_template_enabled else None
         )
 
-        created: Sandbox | None = None
-        from_memory_fork = False
         if warm_ckpt:
-            try:
-                created = self._client.create(
-                    CreateSandboxRequest(
-                        name=name,
-                        checkpoint_id=warm_ckpt,
-                        restore_memory=True,
-                        timeout_minutes=spec.timeout_minutes,
-                        idle_timeout_minutes=spec.idle_timeout_minutes,
-                        region=spec.region,
-                        team_id=spec.team_id,
-                        network_allowlist=spec.network_allowlist,
-                        network_denylist=spec.network_denylist,
-                        labels=labels,
-                    )
-                )
-                from_memory_fork = True
-            except APIError:
-                self._store.remove_warm_template(key)
-                created = None
-
-        if created is None:
-            created = self._client.create(
-                CreateSandboxRequest(
-                    name=name,
-                    docker_image=resolved_image,
-                    arch=spec.arch,
-                    cpu_cores=spec.cpu_cores,
-                    memory_gb=spec.memory_gb,
-                    disk_size_gb=spec.disk_size_gb,
+            def _make_warm_req(idx: int) -> CreateSandboxRequest:
+                suffix = "" if idx == 0 else f"-{idx}"
+                return CreateSandboxRequest(
+                    name=f"{name}{suffix}",
+                    checkpoint_id=warm_ckpt,
+                    restore_memory=True,
                     timeout_minutes=spec.timeout_minutes,
                     idle_timeout_minutes=spec.idle_timeout_minutes,
                     region=spec.region,
@@ -918,14 +962,64 @@ class StandbyPool:
                     network_denylist=spec.network_denylist,
                     labels=labels,
                 )
+
+            try:
+                prepared, _ = _prepare_low_rtt_sandbox(
+                    self._client,
+                    _make_warm_req,
+                    config=self._config,
+                    script=STANDBY_AMP_REFRESH_SCRIPT,
+                    base_envs=None,
+                    enable_hedging=True,
+                    deadline=deadline,
+                    action_label="standby readiness probe",
+                    log=self._log,
+                )
+                with self._lock:
+                    self._standby_checkpoints[prepared.id] = warm_ckpt
+                self._log(f"Prepared warm base standby {prepared.id}")
+                return prepared.model_copy(update={"status": "RUNNING"})
+            except APIError:
+                self._store.remove_warm_template(key)
+            except Exception as exc:
+                self._log(f"Warning: failed to prepare warm base standby: {exc}")
+                return None
+
+        def _make_cold_req(idx: int) -> CreateSandboxRequest:
+            suffix = "" if idx == 0 else f"-{idx}"
+            return CreateSandboxRequest(
+                name=f"{name}{suffix}",
+                docker_image=resolved_image,
+                arch=spec.arch,
+                cpu_cores=spec.cpu_cores,
+                memory_gb=spec.memory_gb,
+                disk_size_gb=spec.disk_size_gb,
+                timeout_minutes=spec.timeout_minutes,
+                idle_timeout_minutes=spec.idle_timeout_minutes,
+                region=spec.region,
+                team_id=spec.team_id,
+                network_allowlist=spec.network_allowlist,
+                network_denylist=spec.network_denylist,
+                labels=labels,
             )
 
-        return self._finalize_standby_vm(
-            created,
-            deadline,
-            f"base standby {created.id}",
-            skip_prewarm=from_memory_fork,
-        )
+        try:
+            prewarmed, _ = _prepare_low_rtt_sandbox(
+                self._client,
+                _make_cold_req,
+                config=self._config,
+                script=TEMPLATE_PREWARM_SCRIPT,
+                base_envs={"PRIME_ORB_UPDATE_AMP": "1"},
+                enable_hedging=True,
+                deadline=deadline,
+                action_label="standby prewarm",
+                log=self._log,
+            )
+            self._log(f"Prepared warm base standby {prewarmed.id}")
+            return prewarmed.model_copy(update={"status": "RUNNING"})
+        except Exception as exc:
+            self._log(f"Warning: failed to prepare base standby: {exc}")
+            return None
 
     def _create_project_standby(
         self, key: str, orb_snapshot_id: str, spec: OrbSpec
@@ -939,87 +1033,58 @@ class StandbyPool:
             return None
 
         deadline = time.monotonic() + 240.0
-        name = f"amp-proj-standby-{int(time.time())}"
+        ts = int(time.time())
+        name = f"amp-proj-standby-{ts}"
         labels = [ORB_STANDBY_LABEL, standby_key_label(key)]
         use_memory = snap_mode == snapshot_memory_mode(spec)
 
-        metadata_kwargs = dict(
-            name=name,
-            checkpoint_id=ckpt_id,
-            timeout_minutes=spec.timeout_minutes,
-            idle_timeout_minutes=spec.idle_timeout_minutes,
-            region=spec.region,
-            team_id=spec.team_id,
-            network_allowlist=spec.network_allowlist,
-            network_denylist=spec.network_denylist,
-            labels=labels,
-        )
-        try:
+        def _make_proj_req(idx: int) -> CreateSandboxRequest:
+            suffix = "" if idx == 0 else f"-{idx}"
+            common = dict(
+                name=f"{name}{suffix}",
+                checkpoint_id=ckpt_id,
+                timeout_minutes=spec.timeout_minutes,
+                idle_timeout_minutes=spec.idle_timeout_minutes,
+                region=spec.region,
+                team_id=spec.team_id,
+                network_allowlist=spec.network_allowlist,
+                network_denylist=spec.network_denylist,
+                labels=labels,
+            )
             if use_memory:
-                created = self._client.create(
-                    CreateSandboxRequest(restore_memory=True, **metadata_kwargs)
-                )
-            else:
-                created = self._client.create(
-                    CreateSandboxRequest(
-                        cpu_cores=spec.cpu_cores,
-                        memory_gb=spec.memory_gb,
-                        **metadata_kwargs,
-                    )
-                )
+                return CreateSandboxRequest(restore_memory=True, **common)
+            return CreateSandboxRequest(
+                cpu_cores=spec.cpu_cores,
+                memory_gb=spec.memory_gb,
+                **common,
+            )
+
+        try:
+            prepared, _ = _prepare_low_rtt_sandbox(
+                self._client,
+                _make_proj_req,
+                config=self._config,
+                script=STANDBY_AMP_REFRESH_SCRIPT if use_memory else TEMPLATE_PREWARM_SCRIPT,
+                base_envs=None if use_memory else {"PRIME_ORB_UPDATE_AMP": "1"},
+                enable_hedging=True,
+                deadline=deadline,
+                action_label="standby readiness probe" if use_memory else "standby prewarm",
+                log=self._log,
+            )
+            with self._lock:
+                self._standby_checkpoints[prepared.id] = ckpt_id
+            self._log(f"Prepared warm project standby ({orb_snapshot_id}) {prepared.id}")
+            return prepared.model_copy(update={"status": "RUNNING"})
         except APIError as exc:
             self._log(
                 f"Warning: project standby create failed for {orb_snapshot_id} ({exc}); pruning"
             )
             self._store.remove_project_snapshot(orb_snapshot_id, team_id=spec.team_id)
             return None
-
-        return self._finalize_standby_vm(
-            created,
-            deadline,
-            f"project standby ({orb_snapshot_id}) {created.id}",
-            skip_prewarm=use_memory,
-        )
-
-    def _finalize_standby_vm(
-        self,
-        created: Sandbox,
-        deadline: float,
-        label: str,
-        *,
-        skip_prewarm: bool = False,
-    ) -> Sandbox | None:
-        try:
-            running = _await_new_sandbox_for_bootstrap(self._client, created, deadline)
-            if skip_prewarm:
-                # Memory-forked standbys already have guest RAM/page cache warmed from the
-                # template or promoted snapshot; run a lightweight check that verifies gateway
-                # reachability, warms the HTTP/2 connection pool, and refreshes `amp` CLI +
-                # `prepared-headless-release` if a newer Amp release shipped since the checkpoint.
-                _execute_when_gateway_ready(
-                    self._client,
-                    running.id,
-                    STANDBY_AMP_REFRESH_SCRIPT,
-                    envs=None,
-                    user=self._config.orb_user,
-                    deadline=deadline,
-                    action_label="standby readiness probe",
-                )
-            else:
-                _execute_when_gateway_ready(
-                    self._client,
-                    running.id,
-                    TEMPLATE_PREWARM_SCRIPT,
-                    envs={"PRIME_ORB_UPDATE_AMP": "1"},
-                    user=self._config.orb_user,
-                    deadline=deadline,
-                    action_label="standby prewarm",
-                )
-            self._log(f"Prepared warm {label}")
-            return running.model_copy(update={"status": "RUNNING"})
         except Exception as exc:
-            self._log(f"Warning: failed to prepare {label}: {exc}")
-            _safe_delete_sandbox(self._client, created.id)
+            self._log(
+                f"Warning: failed to prepare project standby ({orb_snapshot_id}): {exc}"
+            )
             return None
 
     def _cool_standby(self, sandbox: Sandbox) -> Sandbox | None:
@@ -1107,13 +1172,55 @@ class StandbyPool:
                 self._log(f"Pre-warmed paused standby sandbox {sbx_id} to RUNNING")
             else:
                 with self._lock:
+                    self._standby_checkpoints.pop(sbx_id, None)
                     bucket = self._pool.get(key, [])
                     self._store.set_standby_ids(key, [sid for sid, _ in bucket])
                 _safe_delete_sandbox(self._client, sbx_id)
 
+    def roll_outdated_standbys_now(self) -> int:
+        """Drain idle standbys whose source checkpoint was superseded (e.g. daily warm-template)."""
+        stale_ids: list[str] = []
+        with self._lock:
+            expected_by_key: dict[str, str | None] = {}
+            if self._default_key and self._config.warm_template_enabled:
+                expected_by_key[self._default_key] = self._store.get_warm_template(
+                    self._default_key
+                )
+            for proj_key, (snap_id, spec) in self._project_targets.items():
+                ckpt_id, mode = self._store.get_project_snapshot_entry(
+                    snap_id, team_id=spec.team_id
+                )
+                if ckpt_id and mode != "uploading":
+                    expected_by_key[proj_key] = ckpt_id
+
+            for key, expected_ckpt in expected_by_key.items():
+                if not expected_ckpt:
+                    continue
+                bucket = self._pool.get(key)
+                if not bucket:
+                    continue
+                kept: list[tuple[str, str]] = []
+                for sid, st in bucket:
+                    rec_ckpt = self._standby_checkpoints.get(sid)
+                    if rec_ckpt and rec_ckpt != expected_ckpt:
+                        self._standby_checkpoints.pop(sid, None)
+                        stale_ids.append(sid)
+                    else:
+                        kept.append((sid, st))
+                if len(kept) != len(bucket):
+                    self._pool[key] = kept
+                    self._store.set_standby_ids(key, [sid for sid, _ in kept])
+
+        for sid in stale_ids:
+            self._log(f"Rolling over standby sandbox {sid} after checkpoint refresh")
+            _safe_delete_sandbox(self._client, sid)
+        return len(stale_ids)
+
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
+                if not self._stop_event.is_set():
+                    self.roll_outdated_standbys_now()
                 while not self._stop_event.is_set():
                     if not self._replenish_batch():
                         break

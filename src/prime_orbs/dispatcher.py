@@ -8,11 +8,13 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 
 from prime_sandboxes import (
     APIError,
+    CommandResponse,
     CommandTimeoutError,
     CreateSandboxRequest,
     ImageClient,
@@ -63,25 +65,72 @@ fi
 ) </dev/null >/dev/null 2>&1 &
 """
 
-TEMPLATE_PREWARM_SCRIPT = """\
+ACTOR_RTT_PROBE_SCRIPT = """\
+set -eu
+actor_url="${AMP_URL:-https://ampcode.com}"
+actor_url="${actor_url%/}/actors"
+curl -o /dev/null -s --max-time 4 \
+  -w 'AMP_RTT_SAMPLE %{time_appconnect} %{time_starttransfer}\\n' "$actor_url" \
+  -o /dev/null \
+  -w 'AMP_RTT_SAMPLE %{time_appconnect} %{time_starttransfer}\\n' "$actor_url" \
+  2>/dev/null || true
+"""
+
+_RTT_ABORT_PRELUDE = """\
+if [ -n "${PRIME_ORB_ABORT_ABOVE_RTT_MS:-}" ] && command -v curl >/dev/null 2>&1; then
+  actor_url="${AMP_URL:-https://ampcode.com}"
+  actor_url="${actor_url%/}/actors"
+  rtt_out="$(curl -o /dev/null -s --max-time 4 \
+    -w 'AMP_RTT_SAMPLE %{time_appconnect} %{time_starttransfer}\\n' "$actor_url" \
+    -o /dev/null \
+    -w 'AMP_RTT_SAMPLE %{time_appconnect} %{time_starttransfer}\\n' "$actor_url" \
+    2>/dev/null || true)"
+  rtt_verdict="$(printf '%s\\n' "$rtt_out" | awk -v lim="$PRIME_ORB_ABORT_ABOVE_RTT_MS" '
+    $1 == "AMP_RTT_SAMPLE" {
+      tls = $2 + 0; ttfb = $3 + 0;
+      if (ttfb > 0 && ttfb > tls) {
+        ms = (ttfb - tls) * 1000.0;
+        if (!seen || ms < best) { best = ms; seen = 1 }
+      }
+    }
+    END {
+      if (seen) {
+        if (best > (lim + 0)) printf "ABORT %.1f\\n", best;
+        else printf "OK %.1f\\n", best;
+      }
+    }')"
+  case "$rtt_verdict" in
+    ABORT\\ *)
+      printf 'AMP_ACTOR_RTT_ABORT_MS=%s\\n' "${rtt_verdict#ABORT }"
+      exit 0
+      ;;
+    OK\\ *)
+      printf 'AMP_ACTOR_RTT_MS=%s\\n' "${rtt_verdict#OK }"
+      ;;
+  esac
+fi"""
+
+TEMPLATE_PREWARM_SCRIPT = f"""\
 set -euo pipefail
-export HOME="${HOME:-/home/user}"
-export USER="${USER:-user}"
-export LOGNAME="${LOGNAME:-$USER}"
+export HOME="${{HOME:-/home/user}}"
+export USER="${{USER:-user}}"
+export LOGNAME="${{LOGNAME:-$USER}}"
 amp_dirs="$HOME/.amp/bin:/opt/git/bin:$HOME/.local/bin:$HOME/.nix-profile/bin"
-export PATH="$amp_dirs:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+export PATH="$amp_dirs:/usr/local/bin:/usr/bin:/bin:${{PATH:-}}"
 cd "$HOME" 2>/dev/null || cd /
-mkdir -p "${HOME}/.config/amp" "${HOME}/.amp"
-[ -f "${HOME}/.config/amp/settings.json" ] || printf '{}\n' > "${HOME}/.config/amp/settings.json"
-if [ "${PRIME_ORB_UPDATE_AMP:-1}" = "1" ] && command -v amp >/dev/null 2>&1; then
+{_RTT_ABORT_PRELUDE}
+cfg_settings="${{HOME}}/.config/amp/settings.json"
+mkdir -p "${{HOME}}/.config/amp" "${{HOME}}/.amp"
+[ -f "$cfg_settings" ] || printf '{{}}\\n' > "$cfg_settings"
+if [ "${{PRIME_ORB_UPDATE_AMP:-1}}" = "1" ] && command -v amp >/dev/null 2>&1; then
   amp update --porcelain || true
 fi
 host="$(hostname 2>/dev/null || true)"
 if [ -n "$host" ] && ! getent hosts "$host" >/dev/null 2>&1; then
   if [ -w /etc/hosts ]; then
-    printf '127.0.0.1 %s\n' "$host" >> /etc/hosts || true
+    printf '127.0.0.1 %s\\n' "$host" >> /etc/hosts || true
   elif command -v sudo >/dev/null 2>&1; then
-    sudo -n sh -c 'printf "127.0.0.1 %s\n" "$1" >> /etc/hosts' _ "$host" >/dev/null 2>&1 || true
+    sudo -n sh -c 'printf "127.0.0.1 %s\\n" "$1" >> /etc/hosts' _ "$host" >/dev/null 2>&1 || true
   fi
 fi
 amp_bin="$(command -v amp 2>/dev/null || true)"
@@ -89,47 +138,48 @@ if [ -n "$amp_bin" ]; then
   # Fault the full ~150MB single-file amp binary into guest RAM/page cache so memory-forked
   # and standby VMs skip cold virtio-blk reads when bootstrap and headless launch amp.
   cat "$amp_bin" >/dev/null 2>&1 || true
-  amp_ver="$("$amp_bin" --version 2>/dev/null | awk '{print $1}' || true)"
+  amp_ver="$("$amp_bin" --version 2>/dev/null | awk '{{print $1}}' || true)"
   if [ -n "$amp_ver" ]; then
     # Tell amp-headless-update-binary the preinstalled CLI release so it checks
     # cli-version.txt via curl (~70ms) instead of spawning a second `amp update` (~400ms)
     # when the binary is already current, and write skip-next-headless-update when we
     # just updated against Amp's release server so the next start skips even the curl RTT.
-    printf 'template %s\n' "$amp_ver" > "${HOME}/.amp/prepared-headless-release"
-    if [ "${PRIME_ORB_UPDATE_AMP:-1}" = "1" ]; then
-      : > "${HOME}/.amp/skip-next-headless-update"
+    printf 'template %s\\n' "$amp_ver" > "${{HOME}}/.amp/prepared-headless-release"
+    if [ "${{PRIME_ORB_UPDATE_AMP:-1}}" = "1" ]; then
+      : > "${{HOME}}/.amp/skip-next-headless-update"
     fi
   fi
 fi
-ws_settings="${HOME}/workspace/.amp/settings.json"
-mkdir -p "${HOME}/workspace/.amp"
-[ -f "$ws_settings" ] || printf '{}\n' > "$ws_settings"
-if [ -d "${HOME}/workspace/repo" ]; then
-  repo_settings="${HOME}/workspace/repo/.amp/settings.json"
-  mkdir -p "${HOME}/workspace/repo/.amp"
-  [ -f "$repo_settings" ] || printf '{}\n' > "$repo_settings"
+ws_settings="${{HOME}}/workspace/.amp/settings.json"
+mkdir -p "${{HOME}}/workspace/.amp"
+[ -f "$ws_settings" ] || printf '{{}}\\n' > "$ws_settings"
+if [ -d "${{HOME}}/workspace/repo" ]; then
+  repo_settings="${{HOME}}/workspace/repo/.amp/settings.json"
+  mkdir -p "${{HOME}}/workspace/repo/.amp"
+  [ -f "$repo_settings" ] || printf '{{}}\\n' > "$repo_settings"
 fi
 getent ahosts ampcode.com tunnel.ampcode.com static.ampcode.com >/dev/null 2>&1 || true
-rm -f "${HOME}/.amp-bootstrap.log"
+rm -f "${{HOME}}/.amp-bootstrap.log"
 sync
 """
 
-STANDBY_AMP_REFRESH_SCRIPT = """\
+STANDBY_AMP_REFRESH_SCRIPT = f"""\
 set -euo pipefail
-export HOME="${HOME:-/home/user}"
-export USER="${USER:-user}"
-export LOGNAME="${LOGNAME:-$USER}"
+export HOME="${{HOME:-/home/user}}"
+export USER="${{USER:-user}}"
+export LOGNAME="${{LOGNAME:-$USER}}"
 amp_dirs="$HOME/.amp/bin:/opt/git/bin:$HOME/.local/bin:$HOME/.nix-profile/bin"
-export PATH="$amp_dirs:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+export PATH="$amp_dirs:/usr/local/bin:/usr/bin:/bin:${{PATH:-}}"
+{_RTT_ABORT_PRELUDE}
 amp_bin="$(command -v amp 2>/dev/null || true)"
 [ -n "$amp_bin" ] || exit 0
-marker="${HOME}/.amp/prepared-headless-release"
+marker="${{HOME}}/.amp/prepared-headless-release"
 cur_ver=""
 if [ -f "$marker" ]; then
   read -r _ cur_ver _ < "$marker" || true
 fi
 if [ -z "$cur_ver" ]; then
-  cur_ver="$("$amp_bin" --version 2>/dev/null | awk '{print $1}' || true)"
+  cur_ver="$("$amp_bin" --version 2>/dev/null | awk '{{print $1}}' || true)"
 fi
 ver_url="https://static.ampcode.com/cli/cli-version.txt"
 latest_ver="$(curl -fsSL --max-time 5 "$ver_url" 2>/dev/null || true)"
@@ -137,18 +187,23 @@ if [ -n "$latest_ver" ] && [ "$cur_ver" != "$latest_ver" ]; then
   "$amp_bin" update --porcelain || true
 fi
 # Fault the full ~150MB single-file amp binary into guest RAM/page cache AND invoke
-# `--version` so Bun extracts `/tmp/.bun-1000-*.node` (~3MB native addon) into tmpfs
-# ahead of time rather than on the thread's first `amp orb bootstrap` launch.
+# `--version` + `orb bootstrap --help` so Bun extracts `/tmp/.bun-1000-*.node` (~3MB
+# native addon) into tmpfs and faults CLI subcommand bytecode + git/TLS pages ahead of time.
 cat "$amp_bin" >/dev/null 2>&1 || true
-cur_ver_fresh="$("$amp_bin" --version 2>/dev/null | awk '{print $1}' || true)"
+git_bin="$(command -v git 2>/dev/null || true)"
+if [ -n "$git_bin" ]; then
+  cat "$git_bin" /etc/ssl/certs/ca-certificates.crt >/dev/null 2>&1 || true
+fi
+cur_ver_fresh="$("$amp_bin" --version 2>/dev/null | awk '{{print $1}}' || true)"
+"$amp_bin" orb bootstrap --help >/dev/null 2>&1 || true
 if [ -n "$cur_ver_fresh" ]; then
   cur_ver="$cur_ver_fresh"
 fi
 if [ -n "$cur_ver" ]; then
-  mkdir -p "${HOME}/.amp"
-  printf 'template %s\n' "$cur_ver" > "$marker"
+  mkdir -p "${{HOME}}/.amp"
+  printf 'template %s\\n' "$cur_ver" > "$marker"
   if [ -n "$latest_ver" ] && [ "$cur_ver" = "$latest_ver" ]; then
-    : > "${HOME}/.amp/skip-next-headless-update"
+    : > "${{HOME}}/.amp/skip-next-headless-update"
   fi
 fi
 """
@@ -1154,7 +1209,7 @@ def _execute_when_gateway_ready(
     resuming: bool = False,
     retry_resume_baseline_error: str | None = None,
     log: LogFn | None = None,
-) -> None:
+) -> CommandResponse:
     """Run `script` as soon as the guest gateway registers, without a throwaway echo RPC."""
     started = time.monotonic()
     last_error: BaseException | None = None
@@ -1181,7 +1236,7 @@ def _execute_when_gateway_ready(
                     f"{action_label} failed in sandbox {sandbox_id} "
                     f"(exit {result.exit_code}): {detail}"
                 )
-            return
+            return result
         except BaseException as exc:
             if not _is_retryable_bootstrap_error(exc):
                 raise
@@ -1305,6 +1360,200 @@ def _launch_bootstrap_when_ready(
     log(f"Started `amp orb bootstrap` in sandbox {sandbox_id}")
 
 
+def _parse_prefixed_float(stdout: str, prefix: str) -> float | None:
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if line.startswith(prefix):
+            try:
+                val = float(line[len(prefix) :].strip())
+            except ValueError:
+                continue
+            if val > 0:
+                return val
+    return None
+
+
+def parse_actor_rtt_ms(stdout: str) -> float | None:
+    """Extract `AMP_ACTOR_RTT_MS=<ms>` or `AMP_RTT_SAMPLE <tls> <ttfb>` origin RTT in ms."""
+    direct = _parse_prefixed_float(stdout, "AMP_ACTOR_RTT_MS=")
+    if direct is not None:
+        return direct
+    best: float | None = None
+    for raw_line in stdout.splitlines():
+        parts = raw_line.strip().split()
+        if len(parts) == 3 and parts[0] == "AMP_RTT_SAMPLE":
+            try:
+                tls_s = float(parts[1])
+                ttfb_s = float(parts[2])
+            except ValueError:
+                continue
+            if ttfb_s > 0 and ttfb_s > tls_s >= 0:
+                sample_ms = (ttfb_s - tls_s) * 1000.0
+                if best is None or sample_ms < best:
+                    best = sample_ms
+    return best
+
+
+def parse_aborted_actor_rtt_ms(stdout: str) -> float | None:
+    """Extract `AMP_ACTOR_RTT_ABORT_MS=<ms>` emitted when a candidate exceeds target RTT."""
+    return _parse_prefixed_float(stdout, "AMP_ACTOR_RTT_ABORT_MS=")
+
+
+def _race_low_rtt_candidates(
+    client: SandboxClient,
+    request_factory: Callable[[int], CreateSandboxRequest],
+    *,
+    initial_sandbox: Sandbox,
+    initial_rtt_ms: float,
+    config: ProviderConfig,
+    deadline: float,
+    log: LogFn,
+) -> tuple[Sandbox, float]:
+    """Race `placement_candidates - 1` parallel VMs to find a cluster closer to Amp's US origin.
+
+    Every non-winning sandbox (including `initial_sandbox` if beaten) is deleted immediately.
+    """
+    best_sbx = initial_sandbox
+    best_rtt = initial_rtt_ms
+    fanout = config.placement_candidates - 1
+    if fanout <= 0 or best_rtt <= config.target_rtt_ms or (deadline - time.monotonic()) <= 35.0:
+        return best_sbx, best_rtt
+
+    batch_indices = list(range(1, 1 + fanout))
+    log(
+        f"Candidate VM {best_sbx.id} landed in high-RTT cluster "
+        f"({best_rtt:.0f}ms > {config.target_rtt_ms:.0f}ms to Amp); "
+        f"racing {fanout} parallel candidates for lower-RTT placement ..."
+    )
+
+    def _probe_one(idx: int) -> tuple[Sandbox, float | None] | None:
+        try:
+            cand = client.create(request_factory(idx))
+        except Exception:
+            return None
+        try:
+            probe_deadline = min(deadline - 10.0, time.monotonic() + 45.0)
+            running = _await_new_sandbox_for_bootstrap(client, cand, probe_deadline)
+            res = _execute_when_gateway_ready(
+                client,
+                running.id,
+                ACTOR_RTT_PROBE_SCRIPT,
+                envs=None,
+                user=config.orb_user,
+                deadline=probe_deadline,
+                action_label="actor RTT probe",
+            )
+            return running, parse_actor_rtt_ms(res.stdout)
+        except Exception:
+            _safe_delete_sandbox(client, cand.id)
+            return None
+
+    with ThreadPoolExecutor(
+        max_workers=fanout, thread_name_prefix="prime-rtt-place"
+    ) as pool:
+        probed = list(pool.map(_probe_one, batch_indices))
+
+    for item in probed:
+        if item is None:
+            continue
+        cand, cand_rtt = item
+        if cand_rtt is not None and cand_rtt < best_rtt:
+            _safe_delete_sandbox(client, best_sbx.id)
+            best_sbx = cand
+            best_rtt = cand_rtt
+        else:
+            _safe_delete_sandbox(client, cand.id)
+
+    return best_sbx, best_rtt
+
+
+def _prepare_low_rtt_sandbox(
+    client: SandboxClient,
+    request_factory: Callable[[int], CreateSandboxRequest],
+    *,
+    config: ProviderConfig,
+    script: str,
+    base_envs: dict[str, str] | None,
+    enable_hedging: bool,
+    deadline: float,
+    action_label: str,
+    log: LogFn,
+) -> tuple[Sandbox, float | None]:
+    """Create and prepare a VM, racing parallel candidates when live placement has high RTT.
+
+    Prime's scheduler places each newly created or memory-forked VM independently across global
+    clusters (~35ms US vs ~115-130ms EU vs ~155-200ms APAC to `ampcode.com/actors`), while an
+    already-placed standby VM stays on its node when claimed by a thread. Hedging standby
+    placement off the dispatch critical path saves ~3-5s across Amp's ~28 sequential bootstrap
+    WebSocket RPCs without adding any cost when the initial VM lands in the US (`<= target_rtt_ms`).
+    """
+    created_0 = client.create(request_factory(0))
+    can_race = (
+        enable_hedging
+        and config.placement_candidates > 1
+        and (deadline - time.monotonic()) > 45.0
+    )
+    first_envs: dict[str, str] | None
+    if can_race:
+        first_envs = {
+            **(base_envs or {}),
+            "PRIME_ORB_ABORT_ABOVE_RTT_MS": f"{config.target_rtt_ms:g}",
+        }
+    else:
+        first_envs = dict(base_envs) if base_envs is not None else None
+
+    try:
+        running_0 = _await_new_sandbox_for_bootstrap(client, created_0, deadline)
+        res_0 = _execute_when_gateway_ready(
+            client,
+            running_0.id,
+            script,
+            envs=first_envs,
+            user=config.orb_user,
+            deadline=deadline,
+            action_label=action_label,
+        )
+    except BaseException:
+        _safe_delete_sandbox(client, created_0.id)
+        raise
+
+    aborted_rtt = parse_aborted_actor_rtt_ms(res_0.stdout)
+    if aborted_rtt is None:
+        ok_rtt = parse_actor_rtt_ms(res_0.stdout)
+        if ok_rtt is not None:
+            log(f"Selected low-RTT VM {running_0.id} ({ok_rtt:.0f}ms RTT to Amp)")
+        return running_0, ok_rtt
+
+    best_sbx = running_0
+    try:
+        best_sbx, best_rtt = _race_low_rtt_candidates(
+            client,
+            request_factory,
+            initial_sandbox=running_0,
+            initial_rtt_ms=aborted_rtt,
+            config=config,
+            deadline=deadline,
+            log=log,
+        )
+        log(
+            f"Selected lowest-RTT VM {best_sbx.id} ({best_rtt:.0f}ms RTT to Amp); "
+            f"running {action_label} ..."
+        )
+        _execute_when_gateway_ready(
+            client,
+            best_sbx.id,
+            script,
+            envs=base_envs,
+            user=config.orb_user,
+            deadline=deadline,
+            action_label=action_label,
+        )
+        return best_sbx, best_rtt
+    except BaseException:
+        _safe_delete_sandbox(client, best_sbx.id)
+        raise
+
+
 def build_warm_template(
     config: ProviderConfig,
     *,
@@ -1316,7 +1565,7 @@ def build_warm_template(
     log_fn: LogFn = default_log,
     keep_standby_label: str | None = None,
 ) -> tuple[str, str]:
-    """Boot a clean orb VM, prewarm `amp` in guest RAM, and store its pause checkpoint."""
+    """Boot a clean low-RTT orb VM, prewarm `amp` in guest RAM, and store its pause checkpoint."""
     deadline = time.monotonic() + timeout_seconds
     synthetic_job = DispatchJob(
         operation="spawn",
@@ -1336,7 +1585,7 @@ def build_warm_template(
     key = warm_template_key(resolved_image, spec)
     store = SnapshotStore(config.state_dir)
 
-    template_name = f"amp-orb-template-{int(time.time())}"
+    ts = int(time.time())
     log_fn(
         f"Booting clean template VM ({spec.cpu_cores:g} vCPU, {spec.memory_gb:g} GiB RAM, "
         f"{spec.disk_size_gb:g} GiB disk, scope={scope_label(spec.team_id)}) "
@@ -1347,9 +1596,12 @@ def build_warm_template(
         spec if adopt_standby else replace(spec, timeout_minutes=30, idle_timeout_minutes=None)
     )
     labels = ["amp-orb-standby", keep_standby_label] if adopt_standby else [ORB_TEMPLATE_LABEL]
-    created = sandbox_client.create(
-        CreateSandboxRequest(
-            name=f"amp-orb-standby-{int(time.time())}" if adopt_standby else template_name,
+
+    def _make_template_req(idx: int) -> CreateSandboxRequest:
+        suffix = "" if idx == 0 else f"-{idx}"
+        base_name = f"amp-orb-standby-{ts}" if adopt_standby else f"amp-orb-template-{ts}"
+        return CreateSandboxRequest(
+            name=f"{base_name}{suffix}",
             docker_image=resolved_image,
             arch=template_spec.arch,
             cpu_cores=template_spec.cpu_cores,
@@ -1363,21 +1615,20 @@ def build_warm_template(
             network_denylist=template_spec.network_denylist if adopt_standby else None,
             labels=labels,
         )
+
+    created, _ = _prepare_low_rtt_sandbox(
+        sandbox_client,
+        _make_template_req,
+        config=config,
+        script=TEMPLATE_PREWARM_SCRIPT,
+        base_envs={"PRIME_ORB_UPDATE_AMP": "1" if update_amp_cli else "0"},
+        enable_hedging=adopt_standby,
+        deadline=deadline,
+        action_label="template prewarm",
+        log=log_fn,
     )
     succeeded = False
     try:
-        _await_new_sandbox_for_bootstrap(sandbox_client, created, deadline)
-        log_fn(f"Prewarming Amp CLI inside template VM {created.id} ...")
-        _execute_when_gateway_ready(
-            sandbox_client,
-            created.id,
-            TEMPLATE_PREWARM_SCRIPT,
-            envs={"PRIME_ORB_UPDATE_AMP": "1" if update_amp_cli else "0"},
-            user=config.orb_user,
-            deadline=deadline,
-            action_label="template prewarm",
-        )
-
         log_fn(f"Freezing memory checkpoint on template VM {created.id} ...")
         paused = sandbox_client.pause(created.id)
         _poll_until_paused(sandbox_client, created.id, paused.error_message, deadline)
