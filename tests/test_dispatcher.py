@@ -401,7 +401,10 @@ def test_full_orb_lifecycle_spawn_pause_resume_and_delete(tmp_path: Path) -> Non
         },
     )
     assert len(backend.create_requests) == 1
-    assert backend.exec_calls[-1]["env"] == {"ORB_TOKEN": "orb_tok_repeat"}
+    assert backend.exec_calls[-1]["env"] == {
+        "ORB_TOKEN": "orb_tok_repeat",
+        "PRIME_ORB_SKIP_BOOTSTRAP_UPDATE": "1",
+    }
 
     # 3. Pause freezes VM memory & disk and polls until PAUSED
     _run(backend, tmp_path, {"ORB_OPERATION": "pause", "ORB_ID": "amp-T-001"})
@@ -648,7 +651,8 @@ def test_bootstrap_script_detaches_cleanly_under_real_bash(tmp_path: Path) -> No
     fake_amp = amp_bin_dir / "amp"
     fake_amp.write_text(
         "#!/usr/bin/env bash\n"
-        f'printf "%s|%s|%s\\n" "$*" "${{ORB_TOKEN:-}}" "${{AMP_URL:-}}" > "{marker_file}"\n'
+        f'printf "%s|%s|%s|%s\\n" "$*" "${{ORB_TOKEN:-}}" "${{AMP_URL:-}}" '
+        f'"${{AMP_SKIP_UPDATE_CHECK:-}}" > "{marker_file}"\n'
         "sleep 0.3\n",
         encoding="utf-8",
     )
@@ -678,8 +682,31 @@ def test_bootstrap_script_detaches_cleanly_under_real_bash(tmp_path: Path) -> No
     while not marker_file.is_file() and time.monotonic() < deadline:
         time.sleep(0.02)
     assert marker_file.read_text(encoding="utf-8").strip() == (
-        "orb bootstrap|tok_live_detached|https://ampcode.example"
+        "orb bootstrap|tok_live_detached|https://ampcode.example|"
     )
+
+    # When PRIME_ORB_SKIP_BOOTSTRAP_UPDATE=1 is passed (hot standby / optimistic-running),
+    # BOOTSTRAP_SCRIPT passes AMP_SKIP_UPDATE_CHECK=1 to skip the startup network version check.
+    marker_file.unlink()
+    proc2 = subprocess.run(
+        ["/bin/bash", "-c", BOOTSTRAP_SCRIPT],
+        cwd="/",
+        env={
+            "HOME": str(fake_home),
+            "USER": "user",
+            "PATH": "/usr/bin:/bin",
+            "ORB_TOKEN": "tok_live_fast",
+            "PRIME_ORB_SKIP_BOOTSTRAP_UPDATE": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=2,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    deadline = time.monotonic() + 2.0
+    while not marker_file.is_file() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert marker_file.read_text(encoding="utf-8").strip() == "orb bootstrap|tok_live_fast||1"
 
 
 def test_warm_memory_template_forks_with_restore_memory_and_survives_thread_delete(

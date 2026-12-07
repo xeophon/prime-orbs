@@ -52,7 +52,8 @@ if ! command -v amp >/dev/null 2>&1; then
   echo "amp CLI binary not found on PATH ($PATH)" >&2
   exit 127
 fi
-nohup setsid amp orb bootstrap </dev/null >>"${HOME}/.amp-bootstrap.log" 2>&1 &
+nohup setsid env ${PRIME_ORB_SKIP_BOOTSTRAP_UPDATE:+AMP_SKIP_UPDATE_CHECK=1} \
+  amp orb bootstrap </dev/null >>"${HOME}/.amp-bootstrap.log" 2>&1 &
 """
 
 TEMPLATE_PREWARM_SCRIPT = """\
@@ -103,17 +104,24 @@ amp_dirs="$HOME/.amp/bin:/opt/git/bin:$HOME/.local/bin:$HOME/.nix-profile/bin"
 export PATH="$amp_dirs:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 amp_bin="$(command -v amp 2>/dev/null || true)"
 [ -n "$amp_bin" ] || exit 0
-cur_ver="$("$amp_bin" --version 2>/dev/null | awk '{print $1}' || true)"
+marker="${HOME}/.amp/prepared-headless-release"
+cur_ver=""
+if [ -f "$marker" ]; then
+  read -r _ cur_ver _ < "$marker" || true
+fi
+if [ -z "$cur_ver" ]; then
+  cur_ver="$("$amp_bin" --version 2>/dev/null | awk '{print $1}' || true)"
+fi
 ver_url="https://static.ampcode.com/cli/cli-version.txt"
 latest_ver="$(curl -fsSL --max-time 5 "$ver_url" 2>/dev/null || true)"
 if [ -n "$latest_ver" ] && [ "$cur_ver" != "$latest_ver" ]; then
   "$amp_bin" update --porcelain || true
-  cat "$amp_bin" >/dev/null 2>&1 || true
   cur_ver="$("$amp_bin" --version 2>/dev/null | awk '{print $1}' || true)"
 fi
+cat "$amp_bin" >/dev/null 2>&1 || true
 if [ -n "$cur_ver" ]; then
   mkdir -p "${HOME}/.amp"
-  printf 'template %s\n' "$cur_ver" > "${HOME}/.amp/prepared-headless-release"
+  printf 'template %s\n' "$cur_ver" > "$marker"
 fi
 """
 
@@ -123,6 +131,7 @@ StandbyClaimFn = Callable[[str, OrbSpec, float, LogFn], tuple[str, bool] | None]
 ProjectStandbyClaimFn = Callable[[str, OrbSpec, float, LogFn], tuple[str, bool] | None]
 ProjectStandbyTouchFn = Callable[[str, OrbSpec], None]
 SnapshotSavedFn = Callable[[str, str, OrbSpec], None]
+LiveSnapshotFn = Callable[[str, str, str, OrbSpec, int | None], None]
 DeferredPauseFn = Callable[[str, str], None]
 CancelDeferredPauseFn = Callable[[str], None]
 
@@ -245,6 +254,7 @@ def _await_new_sandbox_for_bootstrap(
     if created.status == "RUNNING":
         return created
     if _has_cached_gateway_auth(client, created.id) and not _is_waiting_for_image_build(created):
+        _prefetch_gateway_auth_async(client, created.id)
         return created
     return _poll_until_running(client, created, deadline)
 
@@ -417,6 +427,7 @@ def run_dispatch(
     project_standby_claim_fn: ProjectStandbyClaimFn | None = None,
     project_standby_touch_fn: ProjectStandbyTouchFn | None = None,
     on_snapshot_saved: SnapshotSavedFn | None = None,
+    on_live_snapshot: LiveSnapshotFn | None = None,
     on_deferred_pause: DeferredPauseFn | None = None,
     on_cancel_deferred_pause: CancelDeferredPauseFn | None = None,
 ) -> None:
@@ -457,6 +468,7 @@ def run_dispatch(
                 log_fn,
                 authoritative_index=authoritative_index,
                 on_snapshot_saved=on_snapshot_saved,
+                on_live_snapshot=on_live_snapshot,
                 on_deferred_pause=on_deferred_pause,
             )
         elif job.operation == "delete":
@@ -524,6 +536,7 @@ def _handle_spawn(
                 deadline,
                 log,
                 fast_fail_if_dead=True,
+                skip_bootstrap_update_check=True,
             )
             boot_ms = int((time.monotonic() - boot_started) * 1000)
             total_ms = int((time.monotonic() - spawn_started) * 1000)
@@ -623,6 +636,7 @@ def _handle_spawn(
         )
         acquire_ms = int((time.monotonic() - acquire_started) * 1000)
         resuming_standby = acquire_source in ("paused-standby", "paused-project-standby")
+        skip_bootstrap_update_check = optimistic_running
         try:
             boot_started = time.monotonic()
             _launch_bootstrap_when_ready(
@@ -634,6 +648,7 @@ def _handle_spawn(
                 log,
                 fast_fail_if_dead=optimistic_running,
                 resuming=resuming_standby,
+                skip_bootstrap_update_check=skip_bootstrap_update_check,
             )
             boot_ms = int((time.monotonic() - boot_started) * 1000)
             total_ms = int((time.monotonic() - spawn_started) * 1000)
@@ -1143,8 +1158,10 @@ def _execute_when_gateway_ready(
                 marker in exc_lower
                 for marker in ("unauthenticated", "401", "unauthorized", "invalid token")
             )
-            is_placement_wait = "being placed on a node" in exc_lower or (
-                resuming and "sandbox is paused" in exc_lower
+            is_placement_wait = (
+                "being placed on a node" in exc_lower
+                or "no longer present on its node" in exc_lower
+                or (resuming and "sandbox is paused" in exc_lower)
             )
             if is_auth_err:
                 _invalidate_gateway_auth(client, sandbox_id)
@@ -1226,11 +1243,14 @@ def _launch_bootstrap_when_ready(
     fast_fail_if_dead: bool = False,
     resuming: bool = False,
     retry_resume_baseline_error: str | None = None,
+    skip_bootstrap_update_check: bool = False,
 ) -> None:
     assert job.orb_token is not None
     envs: dict[str, str] = {"ORB_TOKEN": job.orb_token}
     if job.amp_url:
         envs["AMP_URL"] = job.amp_url
+    if skip_bootstrap_update_check:
+        envs["PRIME_ORB_SKIP_BOOTSTRAP_UPDATE"] = "1"
 
     _execute_when_gateway_ready(
         client,
@@ -1470,14 +1490,7 @@ def _try_live_snapshot_checkpoint(
     safety timer pauses the VM if no follow-up `spawn` arrives.
     """
     assert job.orb_snapshot_id is not None
-    with contextlib.suppress(Exception):
-        client.execute_command(
-            sandbox_id,
-            "sync",
-            working_dir="/",
-            timeout=5,
-            user=config.orb_user,
-        )
+    t0 = time.monotonic()
     try:
         ckpt = client.checkpoint(sandbox_id, ttl_seconds=config.snapshot_ttl_seconds)
     except APIError as exc:
@@ -1503,9 +1516,10 @@ def _try_live_snapshot_checkpoint(
         on_snapshot_saved=on_snapshot_saved,
     )
     on_deferred_pause(job.orb_id, sandbox_id)
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
     log(
-        f"Live-checkpointed {sandbox_id} ({ckpt.id}) for snapshot {job.orb_snapshot_id}; "
-        "keeping VM running for immediate follow-up spawn"
+        f"Live-checkpointed {sandbox_id} ({ckpt.id}) for snapshot {job.orb_snapshot_id} "
+        f"in {elapsed_ms}ms; keeping VM running for immediate follow-up spawn"
     )
     return True
 
@@ -1520,6 +1534,7 @@ def _handle_pause(
     *,
     authoritative_index: bool = False,
     on_snapshot_saved: SnapshotSavedFn | None = None,
+    on_live_snapshot: LiveSnapshotFn | None = None,
     on_deferred_pause: DeferredPauseFn | None = None,
 ) -> None:
     want_snapshot = bool(config.snapshots_enabled and job.orb_snapshot_id)
@@ -1533,11 +1548,26 @@ def _handle_pause(
         and cached_state == "RUNNING"
         and want_snapshot
         and job.orb_snapshot_id
-        and on_snapshot_saved is not None
         and on_deferred_pause is not None
         and config.default_spec.gpu_count == 0
     ):
-        if _try_live_snapshot_checkpoint(
+        if on_live_snapshot is not None:
+            snap_spec = replace(config.default_spec, team_id=cached_team)
+            store.set_orb_sandbox(job.orb_id, cached_id, status="RUNNING", team_id=cached_team)
+            on_live_snapshot(
+                job.orb_id,
+                cached_id,
+                job.orb_snapshot_id,
+                snap_spec,
+                config.snapshot_ttl_seconds,
+            )
+            on_deferred_pause(job.orb_id, cached_id)
+            log(
+                f"Queued async live checkpoint for {cached_id} (snapshot {job.orb_snapshot_id}); "
+                "keeping VM running for immediate follow-up spawn"
+            )
+            return
+        if on_snapshot_saved is not None and _try_live_snapshot_checkpoint(
             job=job,
             config=config,
             client=client,

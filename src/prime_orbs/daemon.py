@@ -247,6 +247,11 @@ class DispatchDaemon:
                         on_snapshot_saved=(
                             daemon.snapshot_promoter.submit if same_state_dir else None
                         ),
+                        on_live_snapshot=(
+                            daemon.snapshot_promoter.submit_live_snapshot
+                            if same_state_dir
+                            else None
+                        ),
                         on_deferred_pause=(
                             daemon.schedule_deferred_pause if same_state_dir else None
                         ),

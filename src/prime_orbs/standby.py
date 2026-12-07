@@ -83,14 +83,41 @@ class SnapshotPromoter:
             self._inflight.add(orb_snapshot_id)
         self._executor.submit(self._promote_sync, orb_snapshot_id, disk_checkpoint_id, spec)
 
-    def promote_now(
-        self, orb_snapshot_id: str, disk_checkpoint_id: str, spec: OrbSpec
-    ) -> str | None:
-        """Run finalize + memory promotion synchronously (useful in deterministic tests)."""
-        return self._promote_sync(orb_snapshot_id, disk_checkpoint_id, spec)
+    def submit_live_snapshot(
+        self,
+        orb_id: str,
+        sandbox_id: str,
+        orb_snapshot_id: str,
+        spec: OrbSpec,
+        ttl_seconds: int | None,
+    ) -> None:
+        """Fire a live filesystem checkpoint + promotion off the `pause` critical path.
 
-    def _promote_sync(
-        self, orb_snapshot_id: str, disk_checkpoint_id: str, spec: OrbSpec
+        Called during Amp's mid-setup `pause(ORB_SNAPSHOT_ID) -> spawn` cycle while the VM stays
+        RUNNING, so `pause` returns immediately without waiting for `POST /checkpoints`.
+        """
+        if spec.gpu_count > 0:
+            return
+        with self._lock:
+            if self._closed or orb_snapshot_id in self._inflight:
+                return
+            self._inflight.add(orb_snapshot_id)
+        self._executor.submit(
+            self._live_checkpoint_and_promote_sync,
+            orb_id,
+            sandbox_id,
+            orb_snapshot_id,
+            spec,
+            ttl_seconds,
+        )
+
+    def _live_checkpoint_and_promote_sync(
+        self,
+        orb_id: str,
+        sandbox_id: str,
+        orb_snapshot_id: str,
+        spec: OrbSpec,
+        ttl_seconds: int | None,
     ) -> str | None:
         try:
             current_ckpt, current_mode = self._store.get_project_snapshot_entry(
@@ -102,94 +129,145 @@ class SnapshotPromoter:
                     self._on_promoted(orb_snapshot_id, spec)
                 return current_ckpt
 
-            deadline = time.monotonic() + 300.0
-
-            # Step 1: Ensure the source pause checkpoint is DURABLE (off the thread's pause path!).
-            durable_disk = self._client.wait_for_checkpoint(
-                disk_checkpoint_id, timeout_seconds=max(10.0, deadline - time.monotonic())
+            t0 = time.monotonic()
+            ckpt = self._client.checkpoint(sandbox_id, ttl_seconds=ttl_seconds)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            previous = self._store.set_project_snapshot(
+                orb_snapshot_id, ckpt.id, mode="uploading", team_id=spec.team_id
             )
-            disk_checkpoint_id = durable_disk.id
-            self._store.set_project_snapshot(
-                orb_snapshot_id, disk_checkpoint_id, mode="disk", team_id=spec.team_id
-            )
-
-            # Step 2: Boot a clean VM from that disk checkpoint, warm `amp` in RAM, and pause it.
-            # When the standby pool wants a standby for this project snapshot, label and size it as
-            # a reusable standby VM so it can be adopted directly (skipping a second VM boot!).
-            adoptable = self._on_standby_ready is not None
-            proj_key = project_standby_key(orb_snapshot_id, spec)
-            temp_name = (
-                f"amp-proj-standby-{int(time.time())}"
-                if adoptable
-                else f"amp-snap-warm-{int(time.time())}"
-            )
-            vm_labels = (
-                [ORB_STANDBY_LABEL, standby_key_label(proj_key)]
-                if adoptable
-                else [ORB_TEMPLATE_LABEL]
-            )
+            if (
+                previous
+                and previous != ckpt.id
+                and previous not in self._store.referenced_checkpoint_ids()
+            ):
+                _safe_delete_checkpoint(self._client, previous, time.monotonic() + 60.0)
             self._log(
-                f"Promoting project snapshot {orb_snapshot_id} ({disk_checkpoint_id}, "
-                f"scope={scope_label(spec.team_id)}) to a bootable memory checkpoint ..."
+                f"Live-checkpointed {sandbox_id} ({ckpt.id}) for snapshot {orb_snapshot_id} "
+                f"in {elapsed_ms}ms (async); promoting in background"
             )
-            created = self._client.create(
-                CreateSandboxRequest(
-                    name=temp_name,
-                    checkpoint_id=disk_checkpoint_id,
-                    cpu_cores=spec.cpu_cores,
-                    memory_gb=spec.memory_gb,
-                    timeout_minutes=spec.timeout_minutes if adoptable else 30,
-                    idle_timeout_minutes=spec.idle_timeout_minutes if adoptable else None,
-                    region=spec.region,
-                    team_id=spec.team_id,
-                    network_allowlist=spec.network_allowlist if adoptable else None,
-                    network_denylist=spec.network_denylist if adoptable else None,
-                    labels=vm_labels,
-                )
-            )
-            adopted = False
-            try:
-                _await_new_sandbox_for_bootstrap(self._client, created, deadline)
-                _execute_when_gateway_ready(
-                    self._client,
-                    created.id,
-                    TEMPLATE_PREWARM_SCRIPT,
-                    envs={"PRIME_ORB_UPDATE_AMP": "1"},
-                    user=self._config.orb_user,
-                    deadline=deadline,
-                    action_label="snapshot memory prewarm",
-                )
-                paused = self._client.pause(created.id)
-                _poll_until_paused(self._client, created.id, paused.error_message, deadline)
-                durable = self._client.wait_for_checkpoint(
-                    paused.checkpoint_id, timeout_seconds=max(10.0, deadline - time.monotonic())
-                )
-                self._store.set_project_snapshot(
-                    orb_snapshot_id, durable.id, mode=target_mode, team_id=spec.team_id
-                )
-                if self._on_standby_ready is not None:
-                    with contextlib.suppress(Exception):
-                        paused_sbx = self._client.get(created.id)
-                        adopted = bool(self._on_standby_ready(orb_snapshot_id, spec, paused_sbx))
-            finally:
-                if not adopted:
-                    _safe_delete_sandbox(self._client, created.id)
-
-            if disk_checkpoint_id not in self._store.referenced_checkpoint_ids():
-                _safe_delete_checkpoint(self._client, disk_checkpoint_id, deadline)
+            return self._promote_body(orb_snapshot_id, ckpt.id, spec)
+        except Exception as exc:
             self._log(
-                f"Promoted project snapshot {orb_snapshot_id} -> memory checkpoint {durable.id}"
-                + (f" (adopted standby {created.id})" if adopted else "")
+                f"Warning: async live snapshot checkpoint skipped for {orb_id} "
+                f"({sandbox_id}, {orb_snapshot_id}): {exc}"
             )
-            if not adopted and self._on_promoted is not None:
-                self._on_promoted(orb_snapshot_id, spec)
-            return durable.id
+            return None
+        finally:
+            with self._lock:
+                self._inflight.discard(orb_snapshot_id)
+
+    def promote_now(
+        self, orb_snapshot_id: str, disk_checkpoint_id: str, spec: OrbSpec
+    ) -> str | None:
+        """Run finalize + memory promotion synchronously (useful in deterministic tests)."""
+        return self._promote_sync(orb_snapshot_id, disk_checkpoint_id, spec)
+
+    def _promote_sync(
+        self, orb_snapshot_id: str, disk_checkpoint_id: str, spec: OrbSpec
+    ) -> str | None:
+        try:
+            return self._promote_body(orb_snapshot_id, disk_checkpoint_id, spec)
         except Exception as exc:
             self._log(f"Warning: snapshot memory promotion skipped for {orb_snapshot_id}: {exc}")
             return None
         finally:
             with self._lock:
                 self._inflight.discard(orb_snapshot_id)
+
+    def _promote_body(
+        self, orb_snapshot_id: str, disk_checkpoint_id: str, spec: OrbSpec
+    ) -> str | None:
+        current_ckpt, current_mode = self._store.get_project_snapshot_entry(
+            orb_snapshot_id, team_id=spec.team_id
+        )
+        target_mode = snapshot_memory_mode(spec)
+        if current_ckpt and current_mode == target_mode:
+            if self._on_promoted is not None:
+                self._on_promoted(orb_snapshot_id, spec)
+            return current_ckpt
+
+        deadline = time.monotonic() + 300.0
+
+        # Step 1: Ensure the source pause checkpoint is DURABLE (off the thread's pause path!).
+        durable_disk = self._client.wait_for_checkpoint(
+            disk_checkpoint_id, timeout_seconds=max(10.0, deadline - time.monotonic())
+        )
+        disk_checkpoint_id = durable_disk.id
+        self._store.set_project_snapshot(
+            orb_snapshot_id, disk_checkpoint_id, mode="disk", team_id=spec.team_id
+        )
+
+        # Step 2: Boot a clean VM from that disk checkpoint, warm `amp` in RAM, and pause it.
+        # When the standby pool wants a standby for this project snapshot, label and size it as
+        # a reusable standby VM so it can be adopted directly (skipping a second VM boot!).
+        adoptable = self._on_standby_ready is not None
+        proj_key = project_standby_key(orb_snapshot_id, spec)
+        temp_name = (
+            f"amp-proj-standby-{int(time.time())}"
+            if adoptable
+            else f"amp-snap-warm-{int(time.time())}"
+        )
+        vm_labels = (
+            [ORB_STANDBY_LABEL, standby_key_label(proj_key)]
+            if adoptable
+            else [ORB_TEMPLATE_LABEL]
+        )
+        self._log(
+            f"Promoting project snapshot {orb_snapshot_id} ({disk_checkpoint_id}, "
+            f"scope={scope_label(spec.team_id)}) to a bootable memory checkpoint ..."
+        )
+        created = self._client.create(
+            CreateSandboxRequest(
+                name=temp_name,
+                checkpoint_id=disk_checkpoint_id,
+                cpu_cores=spec.cpu_cores,
+                memory_gb=spec.memory_gb,
+                timeout_minutes=spec.timeout_minutes if adoptable else 30,
+                idle_timeout_minutes=spec.idle_timeout_minutes if adoptable else None,
+                region=spec.region,
+                team_id=spec.team_id,
+                network_allowlist=spec.network_allowlist if adoptable else None,
+                network_denylist=spec.network_denylist if adoptable else None,
+                labels=vm_labels,
+            )
+        )
+        adopted = False
+        try:
+            _await_new_sandbox_for_bootstrap(self._client, created, deadline)
+            _execute_when_gateway_ready(
+                self._client,
+                created.id,
+                TEMPLATE_PREWARM_SCRIPT,
+                envs={"PRIME_ORB_UPDATE_AMP": "1"},
+                user=self._config.orb_user,
+                deadline=deadline,
+                action_label="snapshot memory prewarm",
+            )
+            paused = self._client.pause(created.id)
+            _poll_until_paused(self._client, created.id, paused.error_message, deadline)
+            durable = self._client.wait_for_checkpoint(
+                paused.checkpoint_id, timeout_seconds=max(10.0, deadline - time.monotonic())
+            )
+            self._store.set_project_snapshot(
+                orb_snapshot_id, durable.id, mode=target_mode, team_id=spec.team_id
+            )
+            if self._on_standby_ready is not None:
+                with contextlib.suppress(Exception):
+                    paused_sbx = self._client.get(created.id)
+                    adopted = bool(self._on_standby_ready(orb_snapshot_id, spec, paused_sbx))
+        finally:
+            if not adopted:
+                _safe_delete_sandbox(self._client, created.id)
+
+        if disk_checkpoint_id not in self._store.referenced_checkpoint_ids():
+            _safe_delete_checkpoint(self._client, disk_checkpoint_id, deadline)
+        self._log(
+            f"Promoted project snapshot {orb_snapshot_id} -> memory checkpoint {durable.id}"
+            + (f" (adopted standby {created.id})" if adopted else "")
+        )
+        if not adopted and self._on_promoted is not None:
+            self._on_promoted(orb_snapshot_id, spec)
+        return durable.id
 
     def close(self) -> None:
         with self._lock:
@@ -240,7 +318,7 @@ class StandbyPool:
         self._last_snapshot_gc = 0.0
         self._last_api_keepalive = 0.0
         self._last_amp_refresh = 0.0
-        self._amp_refresh_interval = 1800.0
+        self._amp_refresh_interval = 900.0
 
     def start(self, *, run_background_worker: bool = True) -> None:
         resolved_image = resolve_prime_image(
@@ -305,7 +383,7 @@ class StandbyPool:
                     _execute_when_gateway_ready(
                         self._client,
                         sandbox.id,
-                        "true",
+                        STANDBY_AMP_REFRESH_SCRIPT,
                         envs=None,
                         user=self._config.orb_user,
                         deadline=time.monotonic() + 120.0,
@@ -552,27 +630,10 @@ class StandbyPool:
                         stale_ids.append(sid)
                     self._store.set_standby_ids(proj_key, [])
 
-            # 1. Base standby pool first
-            if self._default_key is not None:
-                cur = len(self._pool.get(self._default_key, ())) + self._creating_count.get(
-                    self._default_key, 0
-                )
-                if cur < self._target_count:
-                    self._creating_count[self._default_key] = (
-                        self._creating_count.get(self._default_key, 0) + 1
-                    )
-                    target: tuple[str, str | None, OrbSpec] | None = (
-                        self._default_key,
-                        None,
-                        self._config.default_spec,
-                    )
-                else:
-                    target = None
-            else:
-                target = None
-
-            # 2. Most-recently-used ready project snapshots next
-            if target is None:
+            if self._target_count > 0 and self._default_key is not None:
+                # 1. Most-recently-used ready project snapshots first so active repos always keep
+                # a hot project standby ready before replenishing the fallback base standby.
+                target: tuple[str, str | None, OrbSpec] | None = None
                 for proj_key, (snap_id, spec) in reversed(list(self._project_targets.items())):
                     ckpt_id, mode = self._store.get_project_snapshot_entry(
                         snap_id, team_id=spec.team_id
@@ -586,6 +647,23 @@ class StandbyPool:
                         )
                         target = (proj_key, snap_id, spec)
                         break
+
+                # 2. Base standby pool next
+                if target is None:
+                    cur = len(self._pool.get(self._default_key, ())) + self._creating_count.get(
+                        self._default_key, 0
+                    )
+                    if cur < self._target_count:
+                        self._creating_count[self._default_key] = (
+                            self._creating_count.get(self._default_key, 0) + 1
+                        )
+                        target = (
+                            self._default_key,
+                            None,
+                            self._config.default_spec,
+                        )
+            else:
+                target = None
 
         for sid in stale_ids:
             _safe_delete_sandbox(self._client, sid)

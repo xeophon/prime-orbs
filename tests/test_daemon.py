@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -405,9 +406,9 @@ def test_async_snapshot_pause_project_standby_claim_and_speculative_resume(
         finally:
             promoter.close()
 
-        base_sbx = pool.replenish_once()
         proj_sbx = pool.replenish_once()
-        assert base_sbx is not None and proj_sbx is not None
+        base_sbx = pool.replenish_once()
+        assert proj_sbx is not None and base_sbx is not None
         assert pool.replenish_once() is None  # Quotas full!
 
         # 4. New project thread with ORB_SNAPSHOT_ID="snap-A" claims proj_sbx in 0 creates & 0 GETs!
@@ -1288,7 +1289,7 @@ def test_live_snapshot_checkpoint_and_http2(
         sbx_id = store.get_orb_sandbox("amp-live-1")
         assert sbx_id is not None
 
-        # Mid-setup pause with ORB_SNAPSHOT_ID -> live checkpoint, VM stays RUNNING!
+        # Mid-setup pause with ORB_SNAPSHOT_ID -> async live checkpoint, VM stays RUNNING!
         get_calls.clear()
         p2 = run_cli(
             {
@@ -1298,10 +1299,17 @@ def test_live_snapshot_checkpoint_and_http2(
             }
         )
         assert p2.returncode == 0, p2.stderr
-        assert "Live-checkpointed" in p2.stderr
+        assert "async live checkpoint" in p2.stderr
         assert sbx_id not in get_calls
         assert sbx_id not in backend.pause_calls
         assert backend.sandboxes[sbx_id]["status"] == "RUNNING"
+        # Async live checkpoint + promotion completes in the background without blocking pause
+        snap_deadline = time.monotonic() + 5.0
+        while (
+            time.monotonic() < snap_deadline
+            and store.get_project_snapshot("snap-live-1") is None
+        ):
+            time.sleep(0.02)
         assert store.get_project_snapshot("snap-live-1") is not None
 
         # Immediate follow-up spawn hits optimistic RUNNING (0 GETs, 0 resumes) & cancels timer!
@@ -1314,6 +1322,47 @@ def test_live_snapshot_checkpoint_and_http2(
         # Timer was cancelled by follow-up spawn, so VM must STILL be RUNNING
         assert sbx_id not in backend.pause_calls
         assert backend.sandboxes[sbx_id]["status"] == "RUNNING"
+
+        # 4. Async live snapshot does not block pause even when Prime's checkpoint API is slow
+        #    and does not run a serial guest `sync` RPC beforehand.
+        checkpoint_gate = threading.Event()
+        orig_checkpoint = backend.checkpoint
+        checkpoint_started = threading.Event()
+
+        def slow_checkpoint(sid: str, *, ttl_seconds: int | None = None):  # type: ignore[no-untyped-def]
+            checkpoint_started.set()
+            checkpoint_gate.wait(timeout=5.0)
+            return orig_checkpoint(sid, ttl_seconds=ttl_seconds)
+
+        backend.checkpoint = slow_checkpoint  # type: ignore[method-assign]
+        p_slow_spawn = run_cli(
+            {"ORB_OPERATION": "spawn", "ORB_ID": "amp-live-async", "ORB_TOKEN": "tok-a1"}
+        )
+        assert p_slow_spawn.returncode == 0, p_slow_spawn.stderr
+        exec_count_before = len(backend.exec_calls)
+        t_pause = time.monotonic()
+        p_slow_pause = run_cli(
+            {
+                "ORB_OPERATION": "pause",
+                "ORB_ID": "amp-live-async",
+                "ORB_SNAPSHOT_ID": "snap-live-async",
+            }
+        )
+        pause_elapsed = time.monotonic() - t_pause
+        assert p_slow_pause.returncode == 0, p_slow_pause.stderr
+        assert pause_elapsed < 1.0, f"pause blocked on slow checkpoint ({pause_elapsed:.2f}s)"
+        # No extra serial `sync` exec RPC on the pause path
+        assert len(backend.exec_calls) == exec_count_before
+        assert checkpoint_started.wait(timeout=2.0)
+        checkpoint_gate.set()
+        async_deadline = time.monotonic() + 5.0
+        while (
+            time.monotonic() < async_deadline
+            and store.get_project_snapshot("snap-live-async") is None
+        ):
+            time.sleep(0.02)
+        assert store.get_project_snapshot("snap-live-async") is not None
+        backend.checkpoint = orig_checkpoint  # type: ignore[method-assign]
 
         # Now test the safety fallback: pause with ORB_SNAPSHOT_ID and NO follow-up spawn ->
         # deferred safety timer pauses the VM after grace window!
