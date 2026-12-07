@@ -22,7 +22,7 @@ DEFAULT_SNAPSHOT_TTL_SECONDS = 96 * 3600
 # Amp enforces a 5-minute (300s) ceiling on each dispatch invocation.
 DEFAULT_DISPATCH_TIMEOUT_SECONDS = 270.0
 DEFAULT_STANDBY_COUNT = 1
-DEFAULT_STANDBY_HOT_SECONDS = 900.0
+DEFAULT_STANDBY_HOT_SECONDS = 1800.0
 DEFAULT_MAX_PROJECT_STANDBYS = 2
 
 OrbOperation = Literal["spawn", "pause", "delete"]
@@ -280,6 +280,20 @@ class ProviderConfig:
             standby_hot_seconds=standby_hot_seconds,
             max_project_standbys=max_project_standbys,
         )
+
+    def with_job_overrides(self, overrides: Mapping[str, str]) -> ProviderConfig:
+        """Fast-path per-job config derivation under `DispatchDaemon`.
+
+        When a job only sets standard `ORB_*` / `AMP_*` variables (no `PRIME_*` / `XDG_*`
+        overrides), returns `self` directly so `dispatch` skips filesystem config reads and
+        re-parsing `PRIME_ORB_TYPES` on every request.
+        """
+        has_provider_override = any(
+            k.startswith(("PRIME_", "XDG_")) or k == "HOME" for k in overrides
+        )
+        if not has_provider_override:
+            return self
+        return self.from_env(overrides)
 
     def resolve_spec(self, job: DispatchJob) -> OrbSpec:
         """Resolve the effective OrbSpec for a dispatch job, applying job image and ORB_TYPE."""

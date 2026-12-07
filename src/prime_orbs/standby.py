@@ -317,6 +317,8 @@ class StandbyPool:
         )
         self._last_snapshot_gc = 0.0
         self._last_api_keepalive = 0.0
+        self._last_gateway_keepalive = 0.0
+        self._gateway_keepalive_interval = 90.0
         self._last_amp_refresh = 0.0
         self._amp_refresh_interval = 900.0
 
@@ -486,10 +488,21 @@ class StandbyPool:
         grouped: dict[str, list[Sandbox]] = {k: [] for k in allowed_quotas}
         to_delete: list[str] = []
 
+        # Safety check: if a RUNNING standby candidate is NOT in our persisted standby list,
+        # probe it before draining so a daemon started against a fresh/empty `state_dir` never
+        # mistakes a live claimed user orb (which permanently carries `amp-orb-standby`) for an
+        # unclaimed standby VM!
+        persisted_id_set = {sid for ids in persisted.values() for sid in ids}
         for sbx in discovered_by_id.values():
             matched_key = next(
                 (label_to_key[lbl] for lbl in sbx.labels if lbl in label_to_key), None
             )
+            if sbx.id not in persisted_id_set and sbx.status == "RUNNING":
+                if self._has_active_orb_bootstrap(sbx.id):
+                    self._log(
+                        f"Skipping active claimed orb sandbox {sbx.id} during standby reconcile"
+                    )
+                    continue
             if (
                 matched_key is not None
                 and sbx.status in ("RUNNING", "PAUSED")
@@ -713,6 +726,44 @@ class StandbyPool:
                     bucket = self._pool.get(key, [])
                     self._store.set_standby_ids(key, [sid for sid, _ in bucket])
         return cooled
+
+    def _has_active_orb_bootstrap(self, sandbox_id: str) -> bool:
+        """Return True when `sandbox_id` is actively running an Amp orb bootstrap/headless agent."""
+        try:
+            res = self._client.execute_command(
+                sandbox_id,
+                "test -f /home/user/.amp/http-headless.pid "
+                "|| pgrep -f 'amp orb bootstrap|amp --dangerously-allow-all --headless' >/dev/null",
+                working_dir="/",
+                timeout=5,
+                user=self._config.orb_user,
+            )
+            return res.exit_code == 0
+        except Exception:
+            return False
+
+    def ping_running_standby_gateways_now(self) -> int:
+        """Keep the gateway -> node tunnel warm on RUNNING standbys so claims complete in ~250ms."""
+        pinged = 0
+        with self._lock:
+            running_ids = [
+                sid
+                for items in self._pool.values()
+                for sid, st in items
+                if st == "RUNNING"
+            ]
+        for sbx_id in running_ids:
+            with contextlib.suppress(Exception):
+                res = self._client.execute_command(
+                    sbx_id,
+                    "true",
+                    working_dir="/",
+                    timeout=5,
+                    user=self._config.orb_user,
+                )
+                if res.exit_code == 0:
+                    pinged += 1
+        return pinged
 
     def refresh_standby_tokens_now(self) -> int:
         """Keep RUNNING standby `gatewayAuth` tokens & HTTP/2 connections warm."""
@@ -1079,6 +1130,13 @@ class StandbyPool:
                     api_client = getattr(self._client, "client", None)
                     if api_client is not None:
                         prewarm_api_connection(api_client)
+                if (
+                    not self._stop_event.is_set()
+                    and not self._is_idle()
+                    and (now - self._last_gateway_keepalive) >= self._gateway_keepalive_interval
+                ):
+                    self._last_gateway_keepalive = now
+                    self.ping_running_standby_gateways_now()
                 if (
                     not self._stop_event.is_set()
                     and not self._is_idle()

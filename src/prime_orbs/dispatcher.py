@@ -41,9 +41,8 @@ ORB_TEMPLATE_LABEL = "amp-orb-template"
 TERMINAL_STATUSES = frozenset({"TERMINATED", "TIMEOUT", "ERROR"})
 
 BOOTSTRAP_SCRIPT = """\
-set -euo pipefail
-export HOME="${HOME:-/home/user}"
-export USER="${USER:-user}"
+set -eu
+export HOME="${HOME:-/home/user}" USER="${USER:-user}"
 export LOGNAME="${LOGNAME:-$USER}"
 amp_dirs="$HOME/.amp/bin:/opt/git/bin:$HOME/.local/bin:$HOME/.nix-profile/bin"
 export PATH="$amp_dirs:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
@@ -52,8 +51,16 @@ if ! command -v amp >/dev/null 2>&1; then
   echo "amp CLI binary not found on PATH ($PATH)" >&2
   exit 127
 fi
-nohup setsid env ${PRIME_ORB_SKIP_BOOTSTRAP_UPDATE:+AMP_SKIP_UPDATE_CHECK=1} \
-  amp orb bootstrap </dev/null >>"${HOME}/.amp-bootstrap.log" 2>&1 &
+if [ -n "${PRIME_ORB_SKIP_BOOTSTRAP_UPDATE:-}" ] && [ -d "$HOME/.amp" ]; then
+  : > "$HOME/.amp/skip-next-headless-update" 2>/dev/null || true
+fi
+(
+  trap '' HUP
+  if [ -n "${PRIME_ORB_SKIP_BOOTSTRAP_UPDATE:-}" ]; then
+    export AMP_SKIP_UPDATE_CHECK=1
+  fi
+  exec amp orb bootstrap </dev/null >>"${HOME}/.amp-bootstrap.log" 2>&1
+) </dev/null >/dev/null 2>&1 &
 """
 
 TEMPLATE_PREWARM_SCRIPT = """\
@@ -86,9 +93,21 @@ if [ -n "$amp_bin" ]; then
   if [ -n "$amp_ver" ]; then
     # Tell amp-headless-update-binary the preinstalled CLI release so it checks
     # cli-version.txt via curl (~70ms) instead of spawning a second `amp update` (~400ms)
-    # when the binary is already current.
+    # when the binary is already current, and write skip-next-headless-update when we
+    # just updated against Amp's release server so the next start skips even the curl RTT.
     printf 'template %s\n' "$amp_ver" > "${HOME}/.amp/prepared-headless-release"
+    if [ "${PRIME_ORB_UPDATE_AMP:-1}" = "1" ]; then
+      : > "${HOME}/.amp/skip-next-headless-update"
+    fi
   fi
+fi
+ws_settings="${HOME}/workspace/.amp/settings.json"
+mkdir -p "${HOME}/workspace/.amp"
+[ -f "$ws_settings" ] || printf '{}\n' > "$ws_settings"
+if [ -d "${HOME}/workspace/repo" ]; then
+  repo_settings="${HOME}/workspace/repo/.amp/settings.json"
+  mkdir -p "${HOME}/workspace/repo/.amp"
+  [ -f "$repo_settings" ] || printf '{}\n' > "$repo_settings"
 fi
 getent ahosts ampcode.com tunnel.ampcode.com static.ampcode.com >/dev/null 2>&1 || true
 rm -f "${HOME}/.amp-bootstrap.log"
@@ -116,12 +135,21 @@ ver_url="https://static.ampcode.com/cli/cli-version.txt"
 latest_ver="$(curl -fsSL --max-time 5 "$ver_url" 2>/dev/null || true)"
 if [ -n "$latest_ver" ] && [ "$cur_ver" != "$latest_ver" ]; then
   "$amp_bin" update --porcelain || true
-  cur_ver="$("$amp_bin" --version 2>/dev/null | awk '{print $1}' || true)"
 fi
+# Fault the full ~150MB single-file amp binary into guest RAM/page cache AND invoke
+# `--version` so Bun extracts `/tmp/.bun-1000-*.node` (~3MB native addon) into tmpfs
+# ahead of time rather than on the thread's first `amp orb bootstrap` launch.
 cat "$amp_bin" >/dev/null 2>&1 || true
+cur_ver_fresh="$("$amp_bin" --version 2>/dev/null | awk '{print $1}' || true)"
+if [ -n "$cur_ver_fresh" ]; then
+  cur_ver="$cur_ver_fresh"
+fi
 if [ -n "$cur_ver" ]; then
   mkdir -p "${HOME}/.amp"
   printf 'template %s\n' "$cur_ver" > "$marker"
+  if [ -n "$latest_ver" ] && [ "$cur_ver" = "$latest_ver" ]; then
+    : > "${HOME}/.amp/skip-next-headless-update"
+  fi
 fi
 """
 
@@ -183,7 +211,9 @@ def _remaining(deadline: float, *, floor: float = 0.25) -> float:
 
 def _fast_poll_delay(elapsed: float) -> float:
     """Poll tightly during short boot/resume/pause windows, then ease off."""
-    if elapsed < 3.0:
+    if elapsed < 1.5:
+        return 0.08
+    if elapsed < 4.0:
         return 0.15
     if elapsed < 15.0:
         return 0.25
@@ -421,6 +451,7 @@ def run_dispatch(
     *,
     sandbox_client: SandboxClient | None = None,
     image_client: ImageClient | None = None,
+    store: SnapshotStore | None = None,
     log_fn: LogFn = default_log,
     authoritative_index: bool = False,
     standby_claim_fn: StandbyClaimFn | None = None,
@@ -439,7 +470,8 @@ def run_dispatch(
         sandbox_client = sandbox_client or tuned_sbx
         image_client = image_client or tuned_img
 
-    store = SnapshotStore(config.state_dir)
+    if store is None:
+        store = SnapshotStore(config.state_dir)
 
     with orb_lock(config.state_dir, job.orb_id, timeout_seconds=_remaining(deadline)):
         if on_cancel_deferred_pause is not None:
@@ -636,7 +668,12 @@ def _handle_spawn(
         )
         acquire_ms = int((time.monotonic() - acquire_started) * 1000)
         resuming_standby = acquire_source in ("paused-standby", "paused-project-standby")
-        skip_bootstrap_update_check = optimistic_running
+        skip_bootstrap_update_check = optimistic_running or acquire_source in (
+            "paused-standby",
+            "paused-project-standby",
+            "warm-template",
+            "project-snapshot-memory",
+        )
         try:
             boot_started = time.monotonic()
             _launch_bootstrap_when_ready(

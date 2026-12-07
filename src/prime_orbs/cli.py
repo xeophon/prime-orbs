@@ -627,7 +627,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--standby-hot-seconds",
         type=float,
         default=None,
-        help="Seconds standby VMs stay RUNNING after activity before auto-pausing (default: 900)",
+        help="Seconds standby VMs stay RUNNING after activity before auto-pausing (default: 1800)",
     )
     sub_run.add_argument(
         "--no-daemon",

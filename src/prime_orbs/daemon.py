@@ -66,6 +66,7 @@ class DispatchDaemon:
         self._enable_standby_worker = enable_standby_worker
 
         self._base_config = ProviderConfig.from_env(self._base_env)
+        self._base_state_dir_resolved = self._base_config.state_dir.resolve()
         self._store = SnapshotStore(self._base_config.state_dir)
         self.standby_pool = StandbyPool(
             self._base_config,
@@ -219,9 +220,19 @@ class DispatchDaemon:
                         merged_env[str(key)] = str(val)
 
                     job = DispatchJob.from_env(merged_env)
-                    config = ProviderConfig.from_env(merged_env)
+                    has_provider_override = any(
+                        k.startswith(("PRIME_", "XDG_")) or k == "HOME"
+                        for k in job_overrides
+                    )
+                    config = (
+                        ProviderConfig.from_env(merged_env)
+                        if has_provider_override
+                        else daemon._base_config
+                    )
                     same_state_dir = (
-                        config.state_dir.resolve() == daemon._base_config.state_dir.resolve()
+                        True
+                        if not has_provider_override
+                        else config.state_dir.resolve() == daemon._base_state_dir_resolved
                     )
                     same_scope = same_state_dir and (
                         config.default_spec.team_id == daemon._base_config.default_spec.team_id
@@ -233,6 +244,7 @@ class DispatchDaemon:
                         config,
                         sandbox_client=daemon.sandbox_client,
                         image_client=daemon.image_client,
+                        store=daemon._store if same_state_dir else None,
                         log_fn=log_fn,
                         authoritative_index=daemon._authoritative_index and same_scope,
                         standby_claim_fn=daemon.standby_pool.claim if same_state_dir else None,

@@ -370,7 +370,8 @@ class SnapshotStore:
                     json.dump(data, handle, indent=2, sort_keys=True)
                     handle.write("\n")
                     handle.flush()
-                    os.fsync(handle.fileno())
+                    if os.environ.get("PRIME_ORB_FSYNC_STATE") == "1":
+                        os.fsync(handle.fileno())
                 os.replace(tmp_name, self.path)
                 st = self.path.stat()
                 with _CACHE_LOCK:

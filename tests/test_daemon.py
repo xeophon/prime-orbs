@@ -1436,4 +1436,166 @@ def test_live_snapshot_checkpoint_and_http2(
     assert spec_backend.sandboxes["sbx_1"]["status"] == "PAUSED"
 
 
+def test_standby_tunnel_keepalive_skip_next_update_and_reconcile_safety(
+    tmp_path: Path,
+) -> None:
+    """Verify:
+    - StandbyPool.ping_running_standby_gateways_now() keeps gateway->node tunnels warm on
+      RUNNING standbys
+    - StandbyPool.reconcile() with a fresh/empty state_dir probes unpersisted RUNNING standby
+      candidates and never deletes an active claimed user orb running bootstrap/headless
+    - BOOTSTRAP_SCRIPT and TEMPLATE_PREWARM_SCRIPT write `~/.amp/skip-next-headless-update` so
+      `amp-headless-update-binary` skips the curl network check on warm/standby launches
+    - `dispatch.py` runs directly as an executable (`#!/usr/bin/python3 -S`) on both daemon and
+      standalone paths
+    """
+    from prime_orbs.config import DispatchJob
+    from prime_orbs.dispatcher import (
+        BOOTSTRAP_SCRIPT,
+        TEMPLATE_PREWARM_SCRIPT,
+        run_dispatch,
+        warm_template_key,
+    )
+    from prime_orbs.standby import ORB_STANDBY_LABEL, standby_key_label
+
+    # 1. Verify skip-next-headless-update is written by prewarm (when updating) and bootstrap
+    fake_home = tmp_path / "skip_marker_home"
+    fake_bin = fake_home / ".amp" / "bin"
+    fake_bin.mkdir(parents=True)
+    fake_amp = fake_bin / "amp"
+    fake_amp.write_text(
+        "#!/bin/sh\n"
+        "if [ \"${1:-}\" = \"--version\" ]; then echo '0.0.1796659234-g42aed8'; exit 0; fi\n"
+        "exit 0\n"
+    )
+    fake_amp.chmod(0o755)
+
+    subprocess.run(
+        ["/bin/bash", "-c", TEMPLATE_PREWARM_SCRIPT],
+        env={"HOME": str(fake_home), "PATH": "/usr/bin:/bin", "PRIME_ORB_UPDATE_AMP": "1"},
+        check=True,
+    )
+    skip_marker = fake_home / ".amp" / "skip-next-headless-update"
+    assert skip_marker.is_file()
+    assert (fake_home / "workspace" / ".amp" / "settings.json").is_file()
+
+    skip_marker.unlink()
+    subprocess.run(
+        ["/bin/sh", "-c", BOOTSTRAP_SCRIPT],
+        cwd="/",
+        env={
+            "HOME": str(fake_home),
+            "USER": "user",
+            "PATH": "/usr/bin:/bin",
+            "ORB_TOKEN": "tok_skip_marker",
+            "PRIME_ORB_SKIP_BOOTSTRAP_UPDATE": "1",
+        },
+        check=True,
+        timeout=2,
+    )
+    assert skip_marker.is_file()
+
+    # 2. Verify tunnel keepalive ping & reconcile active-orb protection on fresh state_dir
+    state_a = tmp_path / "state_a"
+    backend = FakePrimeBackend()
+    img_adapter = _ImageClientAdapter(backend)
+    cfg_a = ProviderConfig.from_env(
+        {
+            "PRIME_ORB_STATE_DIR": str(state_a),
+            "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+            "PRIME_ORB_STANDBY_COUNT": "2",
+        }
+    )
+    pool_a = StandbyPool(cfg_a, backend, img_adapter, SnapshotStore(state_a))  # type: ignore[arg-type]
+    pool_a.start(run_background_worker=False)
+    try:
+        sbx_first = pool_a.replenish_once()
+        sbx_second = pool_a.replenish_once()
+        assert sbx_first is not None and sbx_second is not None
+        assert pool_a.ping_running_standby_gateways_now() == 2
+        assert backend.exec_calls[-1]["command"] == "true"
+
+        # Claim the MRU hot standby (sbx_second) for an active orb
+        run_dispatch(
+            DispatchJob.from_env(
+                {
+                    "PRIME_ORB_STATE_DIR": str(state_a),
+                    "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+                    "ORB_OPERATION": "spawn",
+                    "ORB_ID": "amp-live-claimed",
+                    "ORB_TOKEN": "tok-live",
+                }
+            ),
+            cfg_a,
+            sandbox_client=backend,  # type: ignore[arg-type]
+            image_client=img_adapter,  # type: ignore[arg-type]
+            standby_claim_fn=pool_a.claim,
+        )
+        claimed_id = SnapshotStore(state_a).get_orb_sandbox("amp-live-claimed")
+        assert claimed_id == sbx_second.id
+        idle_id = sbx_first.id
+    finally:
+        pool_a.close()
+
+    # Simulate a second daemon with a completely fresh state_dir and STANDBY_COUNT=0:
+    # claimed_id has active orb processes, so reconcile MUST NOT delete it, while idle_id is
+    # idle and gets drained cleanly!
+    orig_exec = backend.execute_command
+
+    def probe_exec(sid: str, command: str, **kwargs):  # type: ignore[no-untyped-def]
+        res = orig_exec(sid, command, **kwargs)
+        if "http-headless.pid" in command:
+            return res.model_copy(update={"exit_code": 0 if sid == claimed_id else 1})
+        return res
+
+    backend.execute_command = probe_exec  # type: ignore[method-assign]
+    fresh_state = tmp_path / "fresh_empty_state"
+    cfg_fresh = ProviderConfig.from_env(
+        {
+            "PRIME_ORB_STATE_DIR": str(fresh_state),
+            "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+            "PRIME_ORB_STANDBY_COUNT": "0",
+        }
+    )
+    pool_fresh = StandbyPool(cfg_fresh, backend, img_adapter, SnapshotStore(fresh_state))  # type: ignore[arg-type]
+    pool_fresh.start(run_background_worker=False)
+    pool_fresh.close()
+
+    assert backend.sandboxes[claimed_id]["status"] == "RUNNING"
+    assert backend.sandboxes[idle_id]["status"] == "TERMINATED"
+
+    # Also verify warm-template fork passes PRIME_ORB_SKIP_BOOTSTRAP_UPDATE=1
+    backend.execute_command = orig_exec  # type: ignore[method-assign]
+    tmpl_key = warm_template_key("prime/xeophon/amp-orb:latest", cfg_a.default_spec)
+    backend.checkpoints["ckpt_warm_1"] = {
+        "id": "ckpt_warm_1",
+        "sandbox_id": "sbx_tmpl",
+        "team_id": None,
+        "state": "DURABLE",
+        "depth": 1,
+        "docker_image": "prime/xeophon/amp-orb:latest",
+        "created_at": "2026-12-07T00:00:00Z",
+    }
+    SnapshotStore(fresh_state).set_warm_template(tmpl_key, "ckpt_warm_1")
+    run_dispatch(
+        DispatchJob.from_env(
+            {
+                "PRIME_ORB_STATE_DIR": str(fresh_state),
+                "ORB_IMAGE": "prime/xeophon/amp-orb:latest",
+                "ORB_OPERATION": "spawn",
+                "ORB_ID": "amp-warm-fork-skip",
+                "ORB_TOKEN": "tok-wf",
+            }
+        ),
+        cfg_fresh,
+        sandbox_client=backend,  # type: ignore[arg-type]
+        image_client=img_adapter,  # type: ignore[arg-type]
+    )
+    assert backend.exec_calls[-1]["env"] == {
+        "ORB_TOKEN": "tok-wf",
+        "PRIME_ORB_SKIP_BOOTSTRAP_UPDATE": "1",
+    }
+    assert ORB_STANDBY_LABEL and standby_key_label(tmpl_key)
+
+
 

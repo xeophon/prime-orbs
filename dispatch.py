@@ -1,10 +1,10 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -S
 """Amp self-hosted orb dispatch entrypoint for Prime Intellect Sandboxes.
 
 When `prime-orbs run` is hosting its warm UNIX-socket daemon (`PRIME_ORBS_DAEMON_SOCKET`),
-this script forwards the job over the socket using only minimal Python standard library
-imports (~10ms, no SDK import, pathlib, shutil, or virtualenv re-exec). When invoked
-standalone (`amp orb provider ./dispatch.py`), it executes `prime_orbs` directly.
+this script runs under `python3 -S` (skipping `site` / `.pth` scanning) and forwards the job
+over the socket using only built-in/minimal standard library modules (~5ms). When invoked
+standalone (`amp orb provider ./dispatch.py`), it initializes `site` and executes `prime_orbs`.
 """
 
 from __future__ import annotations
@@ -45,7 +45,10 @@ def _try_daemon_fast_path() -> int | None:
 
 def _ensure_environment() -> None:
     import shutil
+    import site
     from pathlib import Path
+
+    site.main()
 
     repo_root = Path(__file__).resolve().parent
     src_dir = repo_root / "src"
