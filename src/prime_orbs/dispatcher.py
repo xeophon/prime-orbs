@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -19,6 +19,7 @@ from prime_sandboxes import (
     CreateSandboxRequest,
     ImageClient,
     Sandbox,
+    SandboxCheckpoint,
     SandboxClient,
     SandboxNotRunningError,
 )
@@ -41,6 +42,7 @@ from .transport import create_tuned_clients, prewarm_gateway_transport
 ORB_MANAGED_LABEL = "amp-orb"
 ORB_TEMPLATE_LABEL = "amp-orb-template"
 TERMINAL_STATUSES = frozenset({"TERMINATED", "TIMEOUT", "ERROR"})
+RECOVERY_STATES = ("PENDING", "FROZEN", "DURABLE")
 
 BOOTSTRAP_SCRIPT = """\
 set -eu
@@ -210,7 +212,7 @@ fi
 
 LogFn = Callable[[str], None]
 # Returns `(sandbox_id, optimistic_running)` or None
-StandbyClaimFn = Callable[[str, OrbSpec, float, LogFn], tuple[str, bool] | None]
+StandbyClaimFn = Callable[[OrbSpec, float, LogFn], tuple[str, bool] | None]
 ProjectStandbyClaimFn = Callable[[str, OrbSpec, float, LogFn], tuple[str, bool] | None]
 ProjectStandbyTouchFn = Callable[[str, OrbSpec], None]
 SnapshotSavedFn = Callable[[str, str, OrbSpec], None]
@@ -251,6 +253,16 @@ def project_standby_key(orb_snapshot_id: str, spec: OrbSpec) -> str:
 
 def snapshot_memory_mode(spec: OrbSpec) -> str:
     return f"memory:{spec.cpu_cores:g}:{spec.memory_gb:g}"
+
+
+def project_snapshot_for_spec(
+    store: SnapshotStore, snapshot_id: str, spec: OrbSpec
+) -> tuple[str | None, str]:
+    return store.get_project_snapshot_entry(
+        snapshot_id,
+        team_id=spec.team_id,
+        memory_mode="disk" if spec.gpu_count else snapshot_memory_mode(spec),
+    )
 
 
 def _aware_utc(ts: datetime) -> datetime:
@@ -339,7 +351,7 @@ def _await_new_sandbox_for_bootstrap(
     if created.status == "RUNNING":
         return created
     if _has_cached_gateway_auth(client, created.id) and not _is_waiting_for_image_build(created):
-        _prefetch_gateway_auth_async(client, created.id)
+        # The next operation already opens the gateway. No parallel HEAD is needed here.
         return created
     return _poll_until_running(client, created, deadline)
 
@@ -358,51 +370,78 @@ def _extract_orb_id_from_labels(sandbox: Sandbox) -> str | None:
     return None
 
 
-def sync_known_orbs(
-    client: SandboxClient,
-    store: SnapshotStore,
-    *,
-    team_id: str | None = None,
-    log_fn: LogFn = default_log,
-) -> dict[str, str]:
-    """Reconcile `store.orb_sandboxes` once on daemon startup for O(0)-GET new-thread checks."""
-    reconciled: dict[str, str] = {}
-    states: dict[str, str] = {}
-    teams: dict[str, str | None] = {}
-
-    stored_orbs = store.all_orb_sandboxes()
-    listed_by_id: dict[str, Sandbox] = {}
-    by_orb: dict[str, list[Sandbox]] = {}
+def list_active_sandboxes(
+    client: SandboxClient, label: str, team_id: str | None
+) -> dict[str, Sandbox]:
+    """List live VMs (including paused ones) without paging through terminated history."""
+    found: dict[str, Sandbox] = {}
     cursor: str | None = None
     seen_cursors: set[str] = set()
     while True:
         page = client.list(
             team_id=sdk_team_param(team_id),
-            labels=[ORB_MANAGED_LABEL],
+            labels=[label],
+            exclude_terminated=True,
             per_page=100,
             cursor=cursor,
         )
         for sbx in page.sandboxes:
-            listed_by_id[sbx.id] = sbx
-            if sbx.status in TERMINAL_STATUSES:
-                continue
-            orb_id = _extract_orb_id_from_labels(sbx)
-            if orb_id:
-                by_orb.setdefault(orb_id, []).append(sbx)
+            if label in sbx.labels and sbx.status not in TERMINAL_STATUSES:
+                found[sbx.id] = sbx
         if not page.has_next or not page.next_cursor or page.next_cursor in seen_cursors:
-            break
+            return found
         seen_cursors.add(page.next_cursor)
         cursor = page.next_cursor
 
-    for orb_id, sbx_id in stored_orbs.items():
-        if sbx_id in listed_by_id:
-            sbx = listed_by_id[sbx_id]
-        else:
-            try:
-                sbx = client.get(sbx_id)
-            except APIError:
-                continue
-        if sbx.status not in TERMINAL_STATUSES:
+
+def get_unlisted_sandboxes(client: SandboxClient, missing: set[str]) -> dict[str, Sandbox]:
+    """Check persisted IDs missing from the live lists, including other team scopes."""
+    ids = list(missing)
+    found: dict[str, Sandbox] = {}
+    for offset in range(0, len(ids), 100):
+        batch = ids[offset : offset + 100]
+        # The batch endpoint omits team and labels. Fetch full records only for survivors
+        # and ambiguous results, falling back to individual GETs on older deployments.
+        if len(batch) > 1:
+            with contextlib.suppress(APIError):
+                result = client.get_sandbox_statuses(batch)
+                gone = {s.sandbox_id for s in result.statuses if s.status in TERMINAL_STATUSES}
+                gone.update(e.sandbox_id for e in result.errors if e.code == "NOT_FOUND")
+                batch = [sid for sid in batch if sid not in gone]
+        for sid in batch:
+            with contextlib.suppress(APIError):
+                sbx = client.get(sid)
+                if sbx.status not in TERMINAL_STATUSES:
+                    found[sid] = sbx
+    return found
+
+
+def sync_known_orbs(
+    client: SandboxClient,
+    store: SnapshotStore,
+    listed_by_id: dict[str, Sandbox],
+    *,
+    team_id: str | None = None,
+    log_fn: LogFn = default_log,
+) -> dict[str, str]:
+    """Reconcile the orb index once on daemon startup for zero-GET new-thread checks."""
+    reconciled: dict[str, str] = {}
+    states: dict[str, str] = {}
+    teams: dict[str, str | None] = {}
+    by_orb: dict[str, list[Sandbox]] = {}
+    for sbx in listed_by_id.values():
+        # Claimed standbys retain their standby label. Only persisted IDs establish ownership.
+        if ORB_MANAGED_LABEL not in sbx.labels:
+            continue
+        orb_id = _extract_orb_id_from_labels(sbx)
+        if orb_id:
+            by_orb.setdefault(orb_id, []).append(sbx)
+
+    stored = store.all_orb_sandboxes()
+    unlisted = get_unlisted_sandboxes(client, set(stored.values()) - listed_by_id.keys())
+    for orb_id, sbx_id in stored.items():
+        sbx = listed_by_id.get(sbx_id) or unlisted.get(sbx_id)
+        if sbx is not None:
             reconciled[orb_id] = sbx.id
             states[orb_id] = sbx.status
             teams[orb_id] = sbx.team_id or store.get_orb_team(orb_id)
@@ -582,7 +621,7 @@ def _handle_spawn(
     spec = config.resolve_spec(job)
     running_sandbox_id: str | None = None
     acquire_source = "unknown"
-    terminated: list[Sandbox] = []
+    terminated: list[tuple[str, str | None]] = []
     resume_baseline_error: str | None = None
 
     # Fast speculative wake path: when local state knows this orb is PAUSED, fire POST /resume
@@ -605,11 +644,9 @@ def _handle_spawn(
                 team_id=resumed.team_id or spec.team_id,
             )
         else:
+            # Checkpoint discovery needs only the source ID and scope, even after deletion.
+            terminated.append((cached_id, store.get_orb_team(job.orb_id) or spec.team_id))
             store.remove_orb_sandbox(job.orb_id)
-            with contextlib.suppress(APIError):
-                dead = client.get(cached_id)
-                if dead.status in TERMINAL_STATUSES:
-                    terminated.append(dead)
     elif cached_id and cached_state == "RUNNING":
         # Fast optimistic re-bootstrap path: skip GET /sandbox/{id} when local state knows this
         # orb is already RUNNING (e.g., retry or reconnect). Falls back on SandboxNotRunningError.
@@ -647,7 +684,7 @@ def _handle_spawn(
             team_id=spec.team_id,
             authoritative_index=authoritative_index,
         )
-        terminated.extend(found_terminated)
+        terminated.extend((s.id, s.team_id or spec.team_id) for s in found_terminated)
         if candidate is not None:
             was_paused = candidate.status == "PAUSED"
             ensured = _ensure_existing_running(client, candidate, job.orb_id, deadline, log)
@@ -663,7 +700,7 @@ def _handle_spawn(
                 )
             else:
                 store.remove_orb_sandbox(job.orb_id)
-                terminated.insert(0, candidate)
+                terminated.insert(0, (candidate.id, candidate.team_id or spec.team_id))
 
     if running_sandbox_id is not None:
         acquire_ms = int((time.monotonic() - spawn_started) * 1000)
@@ -690,11 +727,8 @@ def _handle_spawn(
                 f"Resumed sandbox {running_sandbox_id} for {job.orb_id} could not start "
                 f"({exc}); falling back to checkpoint/image recovery"
             )
+            terminated.insert(0, (running_sandbox_id, store.get_orb_team(job.orb_id)))
             store.remove_orb_sandbox(job.orb_id)
-            with contextlib.suppress(APIError):
-                dead = client.get(running_sandbox_id)
-                if dead.status in TERMINAL_STATUSES:
-                    terminated.append(dead)
         else:
             boot_ms = int((time.monotonic() - boot_started) * 1000)
             total_ms = int((time.monotonic() - spawn_started) * 1000)
@@ -760,6 +794,14 @@ def _handle_spawn(
             _safe_delete_sandbox(client, sandbox_id)
 
 
+def _resume_target_gone(message: str) -> bool:
+    # A terminal /resume conflict already tells us what GET /sandbox/{id} would say.
+    return message.startswith("HTTP 404") or (
+        message.startswith("HTTP 409:")
+        and any(f"(current status: {status})" in message for status in TERMINAL_STATUSES)
+    )
+
+
 def _speculative_resume_for_bootstrap(
     client: SandboxClient,
     sandbox_id: str,
@@ -773,7 +815,7 @@ def _speculative_resume_for_bootstrap(
         accepted = client.resume(sandbox_id)
     except APIError as exc:
         msg = str(exc)
-        if "HTTP 404" in msg or "not found" in msg.lower():
+        if _resume_target_gone(msg) or "not found" in msg.lower():
             return None
         try:
             current = client.get(sandbox_id)
@@ -928,6 +970,8 @@ def _request_resume_with_retry(
             return client.resume(sandbox_id)
         except APIError as exc:
             msg = str(exc)
+            if _resume_target_gone(msg):
+                raise SandboxNotRunningError(sandbox_id, message=msg) from exc
             is_conflict_or_5xx = any(
                 code in msg for code in ("HTTP 409", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504")
             )
@@ -939,42 +983,63 @@ def _request_resume_with_retry(
     raise AssertionError("unreachable")
 
 
-def _get_durable_checkpoint_id(client: SandboxClient, checkpoint_id: str) -> str | None:
+def checkpoint_missing(exc: APIError) -> bool:
+    return "HTTP 404" in str(exc) or "checkpoint not found" in str(exc).lower()
+
+
+def stale_project_checkpoint(exc: APIError) -> bool:
+    # Legacy stores labeled the source orb's private pause as a shared disk checkpoint.
+    return checkpoint_missing(exc) or "pause checkpoint restores only with its memory" in str(exc)
+
+
+def get_available_checkpoint(client: SandboxClient, checkpoint_id: str) -> SandboxCheckpoint | None:
+    """Keep pending uploads and distinguish missing checkpoints from service failures."""
     try:
         ckpt = client.get_checkpoint(checkpoint_id)
-    except APIError:
+    except APIError as exc:
+        if checkpoint_missing(exc):
+            return None
+        raise
+    if ckpt.state not in RECOVERY_STATES or ckpt.merge == "failed":
         return None
-    if ckpt.state == "DURABLE" and ckpt.merge != "failed":
-        return ckpt.id
-    return None
+    return ckpt
+
+
+def _await_checkpoint(
+    client: SandboxClient, ckpt: SandboxCheckpoint, deadline: float
+) -> SandboxCheckpoint:
+    # FROZEN memory is local to the pausing node. Recovery cannot assume it is still there.
+    if ckpt.state != "DURABLE" or ckpt.merge == "pending":
+        return client.wait_for_checkpoint(ckpt.id, timeout_seconds=_remaining(deadline))
+    return ckpt
 
 
 def _find_orb_recovery_checkpoint(
     client: SandboxClient,
     store: SnapshotStore,
     orb_id: str,
-    terminated: list[Sandbox],
-    *,
-    team_id: str | None = None,
-) -> str | None:
+    terminated: list[tuple[str, str | None]],
+    deadline: float,
+) -> SandboxCheckpoint | None:
     recorded = store.get_orb_checkpoint(orb_id)
     if recorded:
-        durable = _get_durable_checkpoint_id(client, recorded)
-        if durable:
-            return durable
+        ckpt = get_available_checkpoint(client, recorded)
+        if ckpt:
+            return _await_checkpoint(client, ckpt, deadline)
         store.remove_orb_checkpoint(orb_id)
 
-    for past in terminated:
-        try:
-            checkpoints = client.list_all_checkpoints(
-                team_id=sdk_team_param(past.team_id or team_id),
-                sandbox_id=past.id,
-                states=["DURABLE"],
-            )
-        except APIError:
-            continue
-        if checkpoints:
-            return checkpoints[-1].id
+    for sandbox_id, team_id in terminated:
+        checkpoints = client.list_all_checkpoints(
+            team_id=sdk_team_param(team_id),
+            sandbox_id=sandbox_id,
+            states=list(RECOVERY_STATES),
+        )
+        for ckpt in reversed(checkpoints):
+            if ckpt.merge == "failed":
+                continue
+            # The daemon no longer indexes the dead VM. Keep the recovery ID across retries.
+            store.set_orb_checkpoint(orb_id, ckpt.id)
+            return _await_checkpoint(client, ckpt, deadline)
     return None
 
 
@@ -1036,7 +1101,7 @@ def _acquire_new_orb_sandbox(
     client: SandboxClient,
     image_client: ImageClient,
     store: SnapshotStore,
-    terminated: list[Sandbox],
+    terminated: list[tuple[str, str | None]],
     deadline: float,
     log: LogFn,
     standby_claim_fn: StandbyClaimFn | None = None,
@@ -1046,12 +1111,14 @@ def _acquire_new_orb_sandbox(
     """Return `(sandbox_id, optimistic_running, source_name)` for a newly acquired orb VM."""
     generation = len(terminated)
 
-    # 1. Recover this orb's disk if a previous sandbox was checkpointed (GPU pause or lost node).
-    recovery_ckpt = _find_orb_recovery_checkpoint(
-        client, store, job.orb_id, terminated, team_id=spec.team_id
-    )
+    # 1. Only this orb can inherit its previous processes and environment after node loss.
+    recovery_ckpt = _find_orb_recovery_checkpoint(client, store, job.orb_id, terminated, deadline)
     if recovery_ckpt:
-        log(f"Restoring {job.orb_id} from orb checkpoint {recovery_ckpt}")
+        if recovery_ckpt.team_id != spec.team_id:
+            raise RuntimeError("Orb checkpoint belongs to a different Prime scope")
+        if recovery_ckpt.has_memory and spec.gpu_count:
+            raise RuntimeError("Cannot restore a paused CPU orb into a GPU sandbox")
+        log(f"Restoring {job.orb_id} from orb checkpoint {recovery_ckpt.id}")
         try:
             created = client.create(
                 _build_create_request(
@@ -1059,32 +1126,35 @@ def _acquire_new_orb_sandbox(
                     orb_type=job.orb_type,
                     spec=spec,
                     generation=generation,
-                    checkpoint_id=recovery_ckpt,
+                    checkpoint_id=recovery_ckpt.id,
+                    restore_memory=recovery_ckpt.has_memory,
                 )
             )
+        except APIError as exc:
+            if not checkpoint_missing(exc):
+                raise
+            log(f"Orb checkpoint {recovery_ckpt.id} no longer exists; falling back")
+            store.remove_orb_checkpoint(job.orb_id)
+        else:
             return (
                 _await_new_sandbox_for_bootstrap(client, created, deadline).id,
                 False,
                 "checkpoint-recovery",
             )
-        except APIError as exc:
-            log(f"Orb checkpoint {recovery_ckpt} restore failed ({exc}); falling back")
-            store.remove_orb_checkpoint(job.orb_id)
 
     # 2. Boot from shared Amp project snapshot (ORB_SNAPSHOT_ID) when available.
     if config.snapshots_enabled and job.orb_snapshot_id:
-        mapped_ckpt, snap_mode = store.get_project_snapshot_entry(
-            job.orb_snapshot_id, team_id=spec.team_id
-        )
+        mapped_ckpt, snap_mode = project_snapshot_for_spec(store, job.orb_snapshot_id, spec)
         if mapped_ckpt:
-            if project_standby_touch_fn is not None and spec.gpu_count == 0:
-                project_standby_touch_fn(job.orb_snapshot_id, spec)
-
-            # 2a. Claim a pre-placed standby VM already booted from this exact project snapshot!
-            if project_standby_claim_fn is not None and spec.gpu_count == 0:
-                claimed_proj = project_standby_claim_fn(
-                    job.orb_snapshot_id, spec, deadline, log
-                )
+            # 2a. Reserve the snapshot standby before waking background pre-warming.
+            if spec.gpu_count == 0:
+                claimed_proj = None
+                if project_standby_claim_fn is not None:
+                    claimed_proj = project_standby_claim_fn(
+                        job.orb_snapshot_id, spec, deadline, log
+                    )
+                if project_standby_touch_fn is not None:
+                    project_standby_touch_fn(job.orb_snapshot_id, spec)
                 if claimed_proj is not None:
                     sid, opt = claimed_proj
                     kind = "hot-project-standby" if opt else "paused-project-standby"
@@ -1096,23 +1166,24 @@ def _acquire_new_orb_sandbox(
                     durable = client.wait_for_checkpoint(
                         mapped_ckpt, timeout_seconds=_remaining(deadline, floor=5.0)
                     )
+                    if durable.has_memory:
+                        raise RuntimeError("Private pause checkpoints cannot be shared")
                     mapped_ckpt = durable.id
                     snap_mode = "disk"
-                    store.set_project_snapshot(
-                        job.orb_snapshot_id,
-                        mapped_ckpt,
-                        mode="disk",
-                        team_id=spec.team_id,
-                    )
-                except (APIError, RuntimeError, TimeoutError) as exc:
+                    # The promoter owns publication. Don't overwrite a concurrent promotion.
+                except (APIError, RuntimeError) as exc:
+                    if isinstance(exc, APIError) and not checkpoint_missing(exc):
+                        raise
                     log(
                         f"Project snapshot {job.orb_snapshot_id} upload did not complete ({exc}); "
                         "falling back to base image"
                     )
-                    store.remove_project_snapshot(job.orb_snapshot_id, team_id=spec.team_id)
+                    store.remove_project_snapshot(
+                        job.orb_snapshot_id, team_id=spec.team_id, checkpoint_id=mapped_ckpt
+                    )
                     mapped_ckpt = None
 
-        if mapped_ckpt:
+        while mapped_ckpt:
             use_memory = snap_mode == snapshot_memory_mode(spec) and spec.gpu_count == 0
             kind_desc = "memory-promoted" if use_memory else "disk"
             log(
@@ -1130,25 +1201,31 @@ def _acquire_new_orb_sandbox(
                         restore_memory=use_memory,
                     )
                 )
-                src = "project-snapshot-memory" if use_memory else "project-snapshot-disk"
-                return _await_new_sandbox_for_bootstrap(client, created, deadline).id, False, src
             except APIError as exc:
+                if not stale_project_checkpoint(exc):
+                    raise
                 log(
                     f"Project snapshot {job.orb_snapshot_id} restore failed ({exc}); "
                     "pruning and falling back"
                 )
-                store.remove_project_snapshot(job.orb_snapshot_id, team_id=spec.team_id)
+                mapped_ckpt = store.remove_project_snapshot(
+                    job.orb_snapshot_id, team_id=spec.team_id, checkpoint_id=mapped_ckpt
+                )
+                snap_mode = "disk"
+            else:
+                src = "project-snapshot-memory" if use_memory else "project-snapshot-disk"
+                return _await_new_sandbox_for_bootstrap(client, created, deadline).id, False, src
+
+    # 3. A pre-placed VM needs no registry lookup, even after the image cache expires.
+    if standby_claim_fn is not None and spec.gpu_count == 0:
+        claimed = standby_claim_fn(spec, deadline, log)
+        if claimed is not None:
+            sid, opt = claimed
+            return sid, opt, ("hot-standby" if opt else "paused-standby")
 
     resolved_image = resolve_prime_image(
         spec.image, image_client, deadline=deadline, team_id=spec.team_id
     )
-
-    # 3. Claim a pre-placed RUNNING/PAUSED VM from the daemon's base standby pool.
-    if standby_claim_fn is not None and spec.gpu_count == 0:
-        claimed = standby_claim_fn(resolved_image, spec, deadline, log)
-        if claimed is not None:
-            sid, opt = claimed
-            return sid, opt, ("hot-standby" if opt else "paused-standby")
 
     # 4. Fork from a pre-booted warm memory checkpoint (`restore_memory=True`) when available.
     if config.warm_template_enabled and spec.gpu_count == 0:
@@ -1221,6 +1298,7 @@ def _execute_when_gateway_ready(
     while True:
         remaining = _remaining(deadline)
         cmd_timeout = max(5, min(30, int(remaining)))
+        attempt_started = time.monotonic()
         try:
             result = client.execute_command(
                 sandbox_id,
@@ -1252,6 +1330,7 @@ def _execute_when_gateway_ready(
             )
             is_placement_wait = (
                 "being placed on a node" in exc_lower
+                or "sandbox is starting" in exc_lower
                 or "no longer present on its node" in exc_lower
                 or (resuming and "sandbox is paused" in exc_lower)
             )
@@ -1309,16 +1388,15 @@ def _execute_when_gateway_ready(
                     if _is_waiting_for_image_build(sbx):
                         time.sleep(min(5.0, _remaining(deadline)))
                         continue
-            delay = (
-                0.05
-                if is_placement_wait and (now - started) < 3.0
-                else (
-                    0.1
-                    if is_placement_wait and (now - started) < 8.0
-                    else _fast_poll_delay(now - started)
-                )
-            )
-            time.sleep(min(delay, _remaining(deadline)))
+            elapsed = now - started
+            if is_placement_wait and elapsed < 8.0:
+                # Pace attempts start-to-start: a remote gateway RTT can exceed the interval.
+                interval = 0.05 if elapsed < 3.0 else 0.1
+                delay = interval - (time.monotonic() - attempt_started)
+            else:
+                delay = _fast_poll_delay(elapsed)
+            if delay > 0:
+                time.sleep(min(delay, _remaining(deadline)))
 
     assert last_error is not None
     raise last_error
@@ -1445,24 +1523,28 @@ def _race_low_rtt_candidates(
             )
             return running, parse_actor_rtt_ms(res.stdout)
         except Exception:
-            _safe_delete_sandbox(client, cand.id)
-            return None
+            return cand, None
 
     with ThreadPoolExecutor(
         max_workers=fanout, thread_name_prefix="prime-rtt-place"
     ) as pool:
-        probed = list(pool.map(_probe_one, batch_indices))
-
-    for item in probed:
-        if item is None:
-            continue
-        cand, cand_rtt = item
-        if cand_rtt is not None and cand_rtt < best_rtt:
-            _safe_delete_sandbox(client, best_sbx.id)
-            best_sbx = cand
-            best_rtt = cand_rtt
-        else:
-            _safe_delete_sandbox(client, cand.id)
+        probes = [pool.submit(_probe_one, idx) for idx in batch_indices]
+        cleanup = {}
+        # Overlap cleanup with slower probes rather than paying one serial DELETE per loser.
+        for future in as_completed(probes):
+            item = future.result()
+            if item is None:
+                continue
+            cand, cand_rtt = item
+            if cand_rtt is not None and cand_rtt < best_rtt:
+                best_sbx, cand = cand, best_sbx
+                best_rtt = cand_rtt
+            cleanup[cand.id] = pool.submit(_safe_delete_sandbox, client, cand.id)
+        for sid, deletion in cleanup.items():
+            try:
+                deletion.result()
+            except APIError as exc:
+                log(f"Warning: could not delete standby candidate {sid}: {exc}")
 
     return best_sbx, best_rtt
 
@@ -1661,13 +1743,13 @@ def _poll_until_paused(
     sandbox_id: str,
     prior_error: str | None,
     deadline: float,
-) -> None:
+) -> Sandbox:
     started = time.monotonic()
     while True:
         remaining = _remaining(deadline)
         current = client.get(sandbox_id)
         if current.status == "PAUSED":
-            return
+            return current
         if current.status in TERMINAL_STATUSES:
             raise RuntimeError(
                 f"Sandbox {sandbox_id} entered {current.status} while pausing: "
@@ -1682,13 +1764,11 @@ def _poll_until_paused(
         time.sleep(min(_fast_poll_delay(time.monotonic() - started), remaining))
 
 
-def _record_project_snapshot_from_checkpoint(
+def _save_project_snapshot(
     *,
     orb_snapshot_id: str,
-    checkpoint_id: str,
-    sandbox: Sandbox | None,
-    snap_spec: OrbSpec | None = None,
-    effective_team: str | None = None,
+    sandbox_id: str,
+    spec: OrbSpec,
     config: ProviderConfig,
     client: SandboxClient,
     store: SnapshotStore,
@@ -1696,120 +1776,33 @@ def _record_project_snapshot_from_checkpoint(
     log: LogFn,
     on_snapshot_saved: SnapshotSavedFn | None,
 ) -> None:
-    if effective_team is None:
-        effective_team = (
-            (sandbox.team_id if sandbox is not None else None)
-            or (store.get_orb_team(sandbox.name) if sandbox is not None else None)
-            or config.default_spec.team_id
-        )
-    if snap_spec is None:
-        if sandbox is not None:
-            snap_spec = replace(
-                config.default_spec,
-                cpu_cores=sandbox.cpu_cores,
-                memory_gb=sandbox.memory_gb,
-                disk_size_gb=sandbox.disk_size_gb,
-                gpu_count=sandbox.gpu_count,
-                gpu_type=sandbox.gpu_type,
-                region=sandbox.region,
-                team_id=effective_team,
-            )
-        else:
-            snap_spec = replace(config.default_spec, team_id=effective_team)
-    is_cpu = snap_spec.gpu_count == 0
+    """Capture the running filesystem, never a private orb's pause checkpoint."""
     existing_ckpt, existing_mode = store.get_project_snapshot_entry(
-        orb_snapshot_id, team_id=effective_team
+        orb_snapshot_id, team_id=spec.team_id
     )
-    if existing_ckpt and existing_mode != "uploading" and _get_durable_checkpoint_id(
-        client, existing_ckpt
-    ):
-        if existing_mode == "disk" and on_snapshot_saved is not None and is_cpu:
-            on_snapshot_saved(orb_snapshot_id, existing_ckpt, snap_spec)
-        return
+    if existing_ckpt and existing_mode != "uploading":
+        existing = get_available_checkpoint(client, existing_ckpt)
+        # Older providers also recorded private pause checkpoints as "disk".
+        if existing and (not existing.has_memory or existing_mode.startswith("memory:")):
+            _await_checkpoint(client, existing, deadline)
+            if existing_mode == "disk" and on_snapshot_saved is not None:
+                on_snapshot_saved(orb_snapshot_id, existing_ckpt, spec)
+            return
 
-    # Under DispatchDaemon (`on_snapshot_saved` provided), return from `pause` immediately
-    # so Amp's mid-setup `pause -> spawn` cycle never stalls on object-storage upload!
-    if on_snapshot_saved is not None and is_cpu:
-        previous = store.set_project_snapshot(
-            orb_snapshot_id, checkpoint_id, mode="uploading", team_id=effective_team
-        )
-        if (
-            previous
-            and previous != checkpoint_id
-            and previous not in store.referenced_checkpoint_ids()
-        ):
-            _safe_delete_checkpoint(client, previous, deadline)
-        log(
-            f"Queued async finalize & memory promotion for project snapshot "
-            f"{orb_snapshot_id} (checkpoint {checkpoint_id})"
-        )
-        on_snapshot_saved(orb_snapshot_id, checkpoint_id, snap_spec)
-        return
-
-    durable = client.wait_for_checkpoint(
-        checkpoint_id, timeout_seconds=_remaining(deadline, floor=5.0)
-    )
+    ckpt = client.checkpoint(sandbox_id, ttl_seconds=config.snapshot_ttl_seconds)
+    if on_snapshot_saved is None:
+        ckpt = client.wait_for_checkpoint(ckpt.id, timeout_seconds=_remaining(deadline))
     previous = store.set_project_snapshot(
-        orb_snapshot_id, durable.id, mode="disk", team_id=effective_team
+        orb_snapshot_id,
+        ckpt.id,
+        mode="uploading" if on_snapshot_saved else "disk",
+        team_id=spec.team_id,
     )
-    if previous and previous != durable.id and previous not in store.referenced_checkpoint_ids():
+    if previous and previous != ckpt.id and previous not in store.referenced_checkpoint_ids():
         _safe_delete_checkpoint(client, previous, deadline)
-    log(f"Saved project snapshot {orb_snapshot_id} -> checkpoint {durable.id}")
-
-
-def _try_live_snapshot_checkpoint(
-    *,
-    job: DispatchJob,
-    config: ProviderConfig,
-    client: SandboxClient,
-    store: SnapshotStore,
-    sandbox_id: str,
-    effective_team: str | None,
-    deadline: float,
-    log: LogFn,
-    on_snapshot_saved: SnapshotSavedFn,
-    on_deferred_pause: DeferredPauseFn,
-) -> bool:
-    """Save `ORB_SNAPSHOT_ID` via a live filesystem checkpoint without pausing the VM.
-
-    Amp only passes `ORB_SNAPSHOT_ID` on `pause` mid-setup, immediately followed by `spawn`
-    for the same orb. Keeping the VM `RUNNING` eliminates the full pause -> resume cycle
-    (~3.5-4s) so the follow-up `spawn` hits the 0-GET optimistic RUNNING fast path; a deferred
-    safety timer pauses the VM if no follow-up `spawn` arrives.
-    """
-    assert job.orb_snapshot_id is not None
-    t0 = time.monotonic()
-    try:
-        ckpt = client.checkpoint(sandbox_id, ttl_seconds=config.snapshot_ttl_seconds)
-    except APIError as exc:
-        log(
-            f"Live snapshot checkpoint failed for {sandbox_id} ({exc}); "
-            "falling back to pause"
-        )
-        return False
-
-    snap_spec = replace(config.default_spec, team_id=effective_team)
-    store.set_orb_sandbox(job.orb_id, sandbox_id, status="RUNNING", team_id=effective_team)
-    _record_project_snapshot_from_checkpoint(
-        orb_snapshot_id=job.orb_snapshot_id,
-        checkpoint_id=ckpt.id,
-        sandbox=None,
-        snap_spec=snap_spec,
-        effective_team=effective_team,
-        config=config,
-        client=client,
-        store=store,
-        deadline=deadline,
-        log=log,
-        on_snapshot_saved=on_snapshot_saved,
-    )
-    on_deferred_pause(job.orb_id, sandbox_id)
-    elapsed_ms = int((time.monotonic() - t0) * 1000)
-    log(
-        f"Live-checkpointed {sandbox_id} ({ckpt.id}) for snapshot {job.orb_snapshot_id} "
-        f"in {elapsed_ms}ms; keeping VM running for immediate follow-up spawn"
-    )
-    return True
+    if on_snapshot_saved is not None:
+        on_snapshot_saved(orb_snapshot_id, ckpt.id, spec)
+    log(f"Saved project snapshot {orb_snapshot_id} -> checkpoint {ckpt.id}")
 
 
 def _handle_pause(
@@ -1855,18 +1848,19 @@ def _handle_pause(
                 "keeping VM running for immediate follow-up spawn"
             )
             return
-        if on_snapshot_saved is not None and _try_live_snapshot_checkpoint(
-            job=job,
-            config=config,
-            client=client,
-            store=store,
-            sandbox_id=cached_id,
-            effective_team=cached_team,
-            deadline=deadline,
-            log=log,
-            on_snapshot_saved=on_snapshot_saved,
-            on_deferred_pause=on_deferred_pause,
-        ):
+        if on_snapshot_saved is not None:
+            _save_project_snapshot(
+                orb_snapshot_id=job.orb_snapshot_id,
+                sandbox_id=cached_id,
+                spec=replace(config.default_spec, team_id=cached_team),
+                config=config,
+                client=client,
+                store=store,
+                deadline=deadline,
+                log=log,
+                on_snapshot_saved=on_snapshot_saved,
+            )
+            on_deferred_pause(job.orb_id, cached_id)
             return
 
     # Speculative pause fast path: when local state knows the orb is RUNNING and this is a normal
@@ -1921,23 +1915,10 @@ def _handle_pause(
         store.set_orb_sandbox(
             job.orb_id, sandbox.id, status="PAUSED", team_id=effective_team
         )
-        if want_snapshot and job.orb_snapshot_id:
-            ckpt_id = store.get_orb_checkpoint(job.orb_id)
-            if not ckpt_id:
-                checkpoints = client.list_checkpoints(sandbox.id)
-                ckpt_id = checkpoints[-1].id if checkpoints else None
-            if ckpt_id:
-                _record_project_snapshot_from_checkpoint(
-                    orb_snapshot_id=job.orb_snapshot_id,
-                    checkpoint_id=ckpt_id,
-                    sandbox=sandbox,
-                    config=config,
-                    client=client,
-                    store=store,
-                    deadline=deadline,
-                    log=log,
-                    on_snapshot_saved=on_snapshot_saved,
-                )
+        if want_snapshot and job.orb_snapshot_id and not store.get_project_snapshot(
+            job.orb_snapshot_id, team_id=effective_team
+        ):
+            log("Cannot capture a new project snapshot from an already paused orb")
         return
 
     if sandbox.status in TERMINAL_STATUSES:
@@ -1957,6 +1938,26 @@ def _handle_pause(
         )
         return
 
+    if want_snapshot and job.orb_snapshot_id:
+        _save_project_snapshot(
+            orb_snapshot_id=job.orb_snapshot_id,
+            sandbox_id=sandbox.id,
+            spec=replace(
+                config.default_spec,
+                cpu_cores=sandbox.cpu_cores,
+                memory_gb=sandbox.memory_gb,
+                disk_size_gb=sandbox.disk_size_gb,
+                region=sandbox.region,
+                team_id=effective_team,
+            ),
+            config=config,
+            client=client,
+            store=store,
+            deadline=deadline,
+            log=log,
+            on_snapshot_saved=on_snapshot_saved,
+        )
+
     try:
         paused = client.pause(sandbox.id)
     except APIError as exc:
@@ -1970,7 +1971,8 @@ def _handle_pause(
                 store=store,
                 sandbox=sandbox,
                 orb_id=job.orb_id,
-                orb_snapshot_id=job.orb_snapshot_id if want_snapshot else None,
+                orb_snapshot_id=None,
+                team_id=effective_team,
                 deadline=deadline,
                 log=log,
             )
@@ -1986,24 +1988,6 @@ def _handle_pause(
         job.orb_id, sandbox.id, status="PAUSED", team_id=effective_team
     )
     log(f"Paused sandbox {sandbox.id} for {job.orb_id}")
-
-    if want_snapshot and job.orb_snapshot_id:
-        snap_source_ckpt = pause_ckpt_id
-        if not snap_source_ckpt:
-            checkpoints = client.list_checkpoints(sandbox.id)
-            snap_source_ckpt = checkpoints[-1].id if checkpoints else None
-        if snap_source_ckpt:
-            _record_project_snapshot_from_checkpoint(
-                orb_snapshot_id=job.orb_snapshot_id,
-                checkpoint_id=snap_source_ckpt,
-                sandbox=sandbox,
-                config=config,
-                client=client,
-                store=store,
-                deadline=deadline,
-                log=log,
-                on_snapshot_saved=on_snapshot_saved,
-            )
 
 
 def _is_pause_unsupported_error(exc: APIError) -> bool:
@@ -2046,29 +2030,30 @@ def expire_stale_project_snapshots(
     ttl_seconds: int | None,
     log_fn: LogFn = default_log,
 ) -> int:
-    """Delete project snapshot checkpoints older than `ttl_seconds` across all scopes."""
-    if not ttl_seconds or ttl_seconds <= 0:
-        return 0
+    """Prune missing project snapshots and expire old checkpoints when TTL is enabled."""
     now = datetime.now(UTC)
     expired = 0
     deadline = time.monotonic() + 60.0
-    modes = store.all_project_snapshot_modes(all_scopes=True)
 
-    for raw_key, ckpt_id in list(store.all_project_snapshots(all_scopes=True).items()):
-        if modes.get(raw_key) == "uploading":
-            continue
+    for raw_key, ckpt_id in store.all_project_snapshots(all_scopes=True).items():
         try:
-            ckpt = client.get_checkpoint(ckpt_id)
-        except APIError:
-            store.remove_raw_project_snapshot_key(raw_key)
+            ckpt = get_available_checkpoint(client, ckpt_id)
+        except APIError as exc:
+            log_fn(f"Cannot check project checkpoint {ckpt_id}; keeping it: {exc}")
+            continue
+        if ckpt is None:
+            store.remove_raw_project_snapshot_key(raw_key, checkpoint_id=ckpt_id)
             expired += 1
             continue
 
         age = (now - _aware_utc(ckpt.created_at)).total_seconds()
-        if ckpt.state != "DURABLE" or ckpt.merge == "failed" or age >= ttl_seconds:
-            store.remove_raw_project_snapshot_key(raw_key)
-            if ckpt_id not in store.referenced_checkpoint_ids():
-                _safe_delete_checkpoint(client, ckpt_id, deadline)
+        if ttl_seconds and 0 < ttl_seconds <= age and ckpt.state == "DURABLE":
+            disk_id = store.remove_raw_project_snapshot_key(
+                raw_key, checkpoint_id=ckpt_id, expired=True
+            )
+            for candidate in (ckpt_id, disk_id):
+                if candidate and candidate not in store.referenced_checkpoint_ids():
+                    _safe_delete_checkpoint(client, candidate, deadline)
             log_fn(f"Expired project snapshot {raw_key} (checkpoint {ckpt_id}, age={int(age)}s)")
             expired += 1
     return expired

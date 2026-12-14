@@ -27,6 +27,7 @@ from .dispatcher import (
     TERMINAL_STATUSES,
     build_warm_template,
     expire_stale_project_snapshots,
+    get_available_checkpoint,
     run_dispatch,
     warm_template_key,
 )
@@ -286,33 +287,14 @@ def cmd_gc_snapshots(args: argparse.Namespace) -> int:
         store,
         ttl_seconds=config.snapshot_ttl_seconds,
     )
-    for raw_key, ckpt_id in store.all_project_snapshots(all_scopes=True).items():
-        try:
-            ckpt = sandbox_client.get_checkpoint(ckpt_id)
-            if ckpt.state != "DURABLE" or ckpt.merge == "failed":
-                store.remove_raw_project_snapshot_key(raw_key)
-                removed += 1
-        except APIError:
-            store.remove_raw_project_snapshot_key(raw_key)
-            removed += 1
 
     for tmpl_key, ckpt_id in store.all_warm_templates().items():
-        try:
-            ckpt = sandbox_client.get_checkpoint(ckpt_id)
-            if ckpt.state != "DURABLE":
-                store.remove_warm_template(tmpl_key)
-                removed += 1
-        except APIError:
+        if get_available_checkpoint(sandbox_client, ckpt_id) is None:
             store.remove_warm_template(tmpl_key)
             removed += 1
 
     for orb_id, ckpt_id in store.all_orb_checkpoints().items():
-        try:
-            ckpt = sandbox_client.get_checkpoint(ckpt_id)
-            if ckpt.state != "DURABLE":
-                store.remove_orb_checkpoint(orb_id)
-                removed += 1
-        except APIError:
+        if get_available_checkpoint(sandbox_client, ckpt_id) is None:
             store.remove_orb_checkpoint(orb_id)
             removed += 1
 
@@ -322,7 +304,9 @@ def cmd_gc_snapshots(args: argparse.Namespace) -> int:
             if sbx.status in TERMINAL_STATUSES:
                 store.remove_orb_sandbox(orb_id)
                 removed += 1
-        except APIError:
+        except APIError as exc:
+            if "HTTP 404" not in str(exc) and "not found" not in str(exc).lower():
+                raise
             store.remove_orb_sandbox(orb_id)
             removed += 1
 
@@ -401,7 +385,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     env[DAEMON_SOCKET_ENV] = str(sock_path)
     with DispatchDaemon(
         sock_path,
-        base_env=env,
+        # Keep both the requested image and the resolved Prime reference matchable by the pool.
+        base_env={**env, "ORB_IMAGE": config.default_spec.image},
         sandbox_client=sandbox_client,
         image_client=image_client,
     ):

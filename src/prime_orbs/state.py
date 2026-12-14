@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import fcntl
 import json
 import os
@@ -19,6 +18,7 @@ _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _STORE_SECTIONS = (
     "project_snapshots",
     "project_snapshot_modes",
+    "project_snapshot_disks",
     "orb_checkpoints",
     "orb_sandboxes",
     "orb_states",
@@ -26,10 +26,6 @@ _STORE_SECTIONS = (
     "warm_templates",
     "standby_sandboxes",
 )
-
-_CACHE_LOCK = threading.Lock()
-# resolved_path -> (st_mtime_ns, st_size, parsed_data)
-_MEMORY_CACHE: dict[Path, tuple[int, int, dict[str, dict[str, str]]]] = {}
 
 
 def _scoped_snapshot_key(orb_snapshot_id: str, team_id: str | None) -> str:
@@ -94,8 +90,10 @@ class SnapshotStore:
     def __init__(self, state_dir: Path) -> None:
         self.state_dir = state_dir
         self.path = state_dir / "snapshots.json"
-        self._resolved_path = self.path.resolve()
         self._lock_path = state_dir / "snapshots.lock"
+        self._lock = threading.Lock()
+        self._cached: dict[str, dict[str, str]] = {}
+        self._stamp: tuple[int, int, int] | None = None
 
     # --- Shared project snapshots (scoped by team_id; backward-compatible for personal) ---
     def get_project_snapshot(
@@ -105,13 +103,15 @@ class SnapshotStore:
         return self._read()["project_snapshots"].get(key)
 
     def get_project_snapshot_entry(
-        self, orb_snapshot_id: str, *, team_id: str | None = None
+        self, orb_snapshot_id: str, *, team_id: str | None = None, memory_mode: str | None = None
     ) -> tuple[str | None, str]:
-        """Return `(checkpoint_id, mode)` (`'disk'`, `'uploading'`, or `'memory:...'`)."""
+        """Select the original filesystem if a promoted VM cannot supply the requested shape."""
         data = self._read()
         key = _scoped_snapshot_key(orb_snapshot_id, team_id)
         ckpt = data["project_snapshots"].get(key)
         mode = data["project_snapshot_modes"].get(key, "disk")
+        if memory_mode is not None and mode.startswith("memory:") and mode != memory_mode:
+            return data["project_snapshot_disks"].get(key), "disk"
         return ckpt, mode
 
     def all_project_snapshots(
@@ -147,26 +147,43 @@ class SnapshotStore:
         *,
         mode: str = "disk",
         team_id: str | None = None,
+        disk_checkpoint_id: str | None = None,
     ) -> str | None:
         key = _scoped_snapshot_key(orb_snapshot_id, team_id)
         with self._mutate() as data:
             previous = data["project_snapshots"].get(key)
             data["project_snapshots"][key] = checkpoint_id
             data["project_snapshot_modes"][key] = mode
+            if disk_checkpoint_id:
+                data["project_snapshot_disks"][key] = disk_checkpoint_id
+            else:
+                data["project_snapshot_disks"].pop(key, None)
             return previous
 
     def remove_project_snapshot(
-        self, orb_snapshot_id: str, *, team_id: str | None = None
-    ) -> None:
+        self, orb_snapshot_id: str, *, team_id: str | None = None, checkpoint_id: str | None = None
+    ) -> str | None:
         key = _scoped_snapshot_key(orb_snapshot_id, team_id)
-        with self._mutate() as data:
-            data["project_snapshots"].pop(key, None)
-            data["project_snapshot_modes"].pop(key, None)
+        return self.remove_raw_project_snapshot_key(key, checkpoint_id=checkpoint_id)
 
-    def remove_raw_project_snapshot_key(self, raw_key: str) -> None:
+    def remove_raw_project_snapshot_key(
+        self, raw_key: str, *, checkpoint_id: str | None = None, expired: bool = False
+    ) -> str | None:
+        """Drop a stale checkpoint, retaining its disk fallback unless the snapshot expired."""
         with self._mutate() as data:
-            data["project_snapshots"].pop(raw_key, None)
-            data["project_snapshot_modes"].pop(raw_key, None)
+            # A failed disk restore must not evict a working promotion or newer snapshot.
+            if checkpoint_id and data["project_snapshots"].get(raw_key) != checkpoint_id:
+                if not expired and data["project_snapshot_disks"].get(raw_key) == checkpoint_id:
+                    data["project_snapshot_disks"].pop(raw_key)
+                return None
+            disk = data["project_snapshot_disks"].pop(raw_key, None)
+            if disk and checkpoint_id and not expired:
+                data["project_snapshots"][raw_key] = disk
+                data["project_snapshot_modes"][raw_key] = "disk"
+            else:
+                data["project_snapshots"].pop(raw_key, None)
+                data["project_snapshot_modes"].pop(raw_key, None)
+            return disk
 
     # --- Per-orb pause/GPU recovery checkpoints (ORB_ID -> checkpoint_id) ---
     def get_orb_checkpoint(self, orb_id: str) -> str | None:
@@ -302,6 +319,7 @@ class SnapshotStore:
         data = self._read()
         return (
             set(data["project_snapshots"].values())
+            | set(data["project_snapshot_disks"].values())
             | set(data["orb_checkpoints"].values())
             | set(data["warm_templates"].values())
         )
@@ -310,33 +328,21 @@ class SnapshotStore:
         return {section: {} for section in _STORE_SECTIONS}
 
     def _read(self) -> dict[str, dict[str, str]]:
-        try:
-            st = self.path.stat()
-        except FileNotFoundError:
-            with _CACHE_LOCK:
-                _MEMORY_CACHE.pop(self._resolved_path, None)
-            return self._empty()
-
-        with _CACHE_LOCK:
-            cached = _MEMORY_CACHE.get(self._resolved_path)
-            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-                return cached[2]
-
-        with acquire_file_lock(self._lock_path, timeout_seconds=30.0):
+        with self._lock:
             return self._read_unlocked_and_cache()
 
     def _read_unlocked_and_cache(self) -> dict[str, dict[str, str]]:
+        # Writers publish by atomic rename. Read a complete version even if a different
+        # process replaces it between stat and open, and cache the inode we actually read.
         try:
             st = self.path.stat()
-            raw_text = self.path.read_text(encoding="utf-8")
-        except OSError:
-            with _CACHE_LOCK:
-                _MEMORY_CACHE.pop(self._resolved_path, None)
-            return self._empty()
-
-        try:
-            raw: Any = json.loads(raw_text)
-        except json.JSONDecodeError:
+            if self._stamp == (st.st_ino, st.st_mtime_ns, st.st_size):
+                return self._cached
+            with self.path.open(encoding="utf-8") as handle:
+                st = os.fstat(handle.fileno())
+                raw: Any = json.load(handle)
+        except (FileNotFoundError, json.JSONDecodeError):
+            self._stamp = None
             return self._empty()
         if not isinstance(raw, dict):
             return self._empty()
@@ -347,20 +353,20 @@ class SnapshotStore:
             if isinstance(value, dict):
                 parsed[section] = {str(k): str(v) for k, v in value.items()}
 
-        with _CACHE_LOCK:
-            _MEMORY_CACHE[self._resolved_path] = (
-                st.st_mtime_ns,
-                st.st_size,
-                copy.deepcopy(parsed),
-            )
+        self._cached = parsed
+        self._stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
         return parsed
 
     @contextlib.contextmanager
     def _mutate(self) -> Iterator[dict[str, dict[str, str]]]:
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        with acquire_file_lock(self._lock_path, timeout_seconds=30.0):
-            data = self._read_unlocked_and_cache()
+        # Queue daemon threads locally instead of making them poll flock in 50ms steps.
+        # Recheck the file under flock for updates by standalone dispatches and the timer.
+        with self._lock, acquire_file_lock(self._lock_path, timeout_seconds=30.0):
+            current = self._read_unlocked_and_cache()
+            data = {section: entries.copy() for section, entries in current.items()}
             yield data
+            if data == current:
+                return
             fd, tmp_name = tempfile.mkstemp(
                 dir=str(self.state_dir), prefix=".snapshots.", suffix=".tmp"
             )
@@ -374,12 +380,8 @@ class SnapshotStore:
                         os.fsync(handle.fileno())
                 os.replace(tmp_name, self.path)
                 st = self.path.stat()
-                with _CACHE_LOCK:
-                    _MEMORY_CACHE[self._resolved_path] = (
-                        st.st_mtime_ns,
-                        st.st_size,
-                        copy.deepcopy(data),
-                    )
+                self._cached = data
+                self._stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_name)

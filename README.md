@@ -7,8 +7,8 @@ Prime Sandboxes are hardware-isolated Linux microVMs with VM memory pause/resume
 | Capability | Support on Prime Sandboxes |
 | --- | --- |
 | **Memory** (processes survive `pause`/`spawn`) | Yes — `pause` freezes VM memory and disk; `resume` restores running processes, Terminal sessions, and services |
-| **Disk** (files survive `pause`/`spawn`) | Yes — rootfs persists across pauses, and if a paused host node is ever lost, `spawn` automatically restores from the sandbox's durable pause checkpoint |
-| **Project snapshots** (`ORB_SNAPSHOT_ID`) | Yes — `pause` saves a durable Prime filesystem checkpoint (with a 96h TTL by default) and later `spawn` jobs cold-boot new orbs directly from it |
+| **Disk** (files survive `pause`/`spawn`) | Yes. If a paused CPU orb loses its host, `spawn` restores both disk and memory from its private pause checkpoint. |
+| **Project snapshots** (`ORB_SNAPSHOT_ID`) | Yes. New orbs share a separate filesystem checkpoint (96h TTL by default). The daemon can prewarm a clean VM for matching CPU and RAM sizes. Other sizes boot from the filesystem. |
 | **Orb types** (`ORB_TYPE`) | Yes — built-in `tiny`/`small`/`medium`/`large`/`xlarge` presets plus custom CPU, memory, disk, GPU, image, and network rules via `PRIME_ORB_TYPES` |
 
 ## Prerequisites
@@ -52,11 +52,13 @@ export AMP_ORB_PROVIDER_TOKEN="aop_live_..."
 amp orb provider /path/to/prime-orbs/dispatch.py
 ```
 
-Or use `prime-orbs run`, which verifies Prime credentials, resolves your `prime/<owner>/amp-orb:latest` image, and hosts an in-memory UNIX-socket worker so `dispatch.py` completes in ~15ms reusing warm HTTP/1.1 & HTTP/2 connection pools:
+For faster starts, use `prime-orbs run`. Its local worker reuses Prime connections and keeps a standby VM ready. A matching hot standby needs only one gateway command to launch `amp orb bootstrap`:
 
 ```bash copy Copy Managed Run Command
 uv run prime-orbs run --warm-template
 ```
+
+Check the `Spawn ready` log for the path, such as `hot-standby`, `warm-template`, or `cold-image`. A warm template still needs a new VM, and its first restore can take longer than an image boot. The logged `total` ends when the guest launches bootstrap. Amp can still be connecting or setting up the project at that point.
 
 Even when `ORB_IMAGE` is left unset (so Amp passes `us-central1-docker.pkg.dev/amp-prod-0/amp-orb/amp-orb:latest`), `dispatch.py` automatically looks up your built `amp-orb:latest` in Prime Images and resolves its `prime/<owner>/amp-orb:latest` reference.
 
@@ -95,7 +97,7 @@ Configure defaults in the `amp orb provider` environment:
 | `PRIME_ORB_STANDBY_HOT_SECONDS` | `1800` (30m) | How long standby VMs stay `RUNNING` after activity before auto-pausing (`0` pauses immediately) |
 | `PRIME_ORB_PLACEMENT_CANDIDATES` | `4` | Total candidate VMs (`1` initial + `N-1` parallel hedged) raced when a standby VM lands on a high-RTT non-US node (`1` disables hedging) |
 | `PRIME_ORB_TARGET_RTT_MS` | `85` | Target warm HTTP/2 origin RTT (ms) to `ampcode.com/actors` (~35ms in US vs ~120–200ms in EU/APAC) |
-| `PRIME_ORB_SNAPSHOTS` | `true` | Enable `ORB_SNAPSHOT_ID` project snapshots (reusing pause checkpoints & promoting them to memory checkpoints in the background) |
+| `PRIME_ORB_SNAPSHOTS` | `true` | Save project files separately from the source orb's memory so other threads can reuse them |
 | `PRIME_ORB_SNAPSHOT_TTL_SECONDS` | `345600` (96h) | Server-side TTL for project snapshot checkpoints (`0` disables expiry) |
 | `PRIME_ORB_STATE_DIR` | `~/.local/state/prime-orbs` | Local directory for per-orb locks and `ORB_SNAPSHOT_ID` mappings |
 | `PRIME_ORB_DISPATCH_TIMEOUT_SECONDS` | `270` | Per-invocation deadline (under Amp's 300s dispatch limit) |

@@ -12,7 +12,7 @@ from test_dispatcher import FakePrimeBackend, _ImageClientAdapter
 
 from prime_orbs.config import ProviderConfig
 from prime_orbs.daemon import DAEMON_SOCKET_ENV, DispatchDaemon, daemon_socket_path
-from prime_orbs.dispatcher import sync_known_orbs
+from prime_orbs.dispatcher import ORB_MANAGED_LABEL, list_active_sandboxes, sync_known_orbs
 from prime_orbs.standby import StandbyPool
 from prime_orbs.state import SnapshotStore
 
@@ -157,7 +157,8 @@ def test_standby_pool_hot_claim_restart_preservation_idle_cooling_and_drain(
 
     # 4. Simulate daemon restart: claimed standby VM MUST remain owned by `amp-claimed-1`
     #    (never reclaimed or drained!), while `standby_two` is re-adopted as PAUSED standby!
-    sync_known_orbs(backend, store)  # type: ignore[arg-type]
+    managed = list_active_sandboxes(backend, ORB_MANAGED_LABEL, None)  # type: ignore[arg-type]
+    sync_known_orbs(backend, store, managed)  # type: ignore[arg-type]
     assert store.get_orb_sandbox("amp-claimed-1") == standby_sbx.id
 
     with DispatchDaemon(
@@ -615,7 +616,6 @@ def test_optimistic_running_rebootstrap_and_promoted_standby_adoption(tmp_path: 
     try:
         # Drain seeded paused standby by claiming it, then replenish from warm_ckpt
         claimed = pool.claim(
-            "prime/xeophon/amp-orb:latest",
             cfg.default_spec,
             time.monotonic() + 30,
             lambda _: None,
@@ -971,7 +971,8 @@ def test_reconcile_skips_redundant_gets_and_cool_idle_pops_before_pausing(tmp_pa
         backend.get = tracked_get  # type: ignore[method-assign]
 
         # Both startup syncs should find the persisted IDs via list() with 0 individual GETs!
-        sync_known_orbs(backend, store)  # type: ignore[arg-type]
+        managed = list_active_sandboxes(backend, ORB_MANAGED_LABEL, None)  # type: ignore[arg-type]
+        sync_known_orbs(backend, store, managed)  # type: ignore[arg-type]
         pool.reconcile()
         assert get_calls == [], f"Expected 0 GETs during startup reconcile, got {get_calls}"
 
@@ -982,7 +983,6 @@ def test_reconcile_skips_redundant_gets_and_cool_idle_pops_before_pausing(tmp_pa
         def pause_with_concurrent_claim(sbx_id: str):  # type: ignore[no-untyped-def]
             claimed_during_pause.append(
                 pool.claim(
-                    "prime/xeophon/amp-orb:latest",
                     cfg.default_spec,
                     time.monotonic() + 10.0,
                     lambda _: None,
@@ -1186,7 +1186,6 @@ def test_gateway_direct_resume_and_standby_amp_refresh_and_prepared_marker(
         def exec_with_concurrent_claim(sid: str, command: str, **kwargs):  # type: ignore[no-untyped-def]
             claimed_mid_refresh.append(
                 pool.claim(
-                    "prime/xeophon/amp-orb:latest",
                     pool_cfg.default_spec,
                     time.monotonic() + 10.0,
                     lambda _: None,
@@ -1201,7 +1200,6 @@ def test_gateway_direct_resume_and_standby_amp_refresh_and_prepared_marker(
         # VM is returned to the pool as RUNNING after refresh completes
         pool_backend.execute_command = orig_pool_exec  # type: ignore[method-assign]
         after = pool.claim(
-            "prime/xeophon/amp-orb:latest",
             pool_cfg.default_spec,
             time.monotonic() + 10.0,
             lambda _: None,
@@ -1810,6 +1808,5 @@ def test_latency_aware_hedged_standby_placement_rollover_and_burst_quota(
         assert standby_key_label(tmpl_key2) and warm_ckpt1
     finally:
         pool3.close()
-
 
 
