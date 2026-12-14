@@ -212,6 +212,7 @@ class FakePrimeBackend:
         self.pause_calls.append(sandbox_id)
         row["errorMessage"] = None
         ckpt = self._make_checkpoint(sandbox_id, ttl_seconds=None)
+        ckpt["has_memory"] = True
         returned = {**row, "checkpointId": ckpt["id"]}
         self._active_poll_queue[sandbox_id] = list(
             self.next_pause_statuses.pop(
@@ -466,8 +467,8 @@ def test_project_snapshots_survive_source_thread_deletion_and_boot_arm64(tmp_pat
     store = SnapshotStore(tmp_path)
     shared_ckpt_id = store.get_project_snapshot("snap-v1")
     assert shared_ckpt_id is not None
-    # Single-checkpoint pause: pause() created exactly 1 checkpoint reused for both orb & snapshot!
-    assert len(backend.checkpoints) == 1
+    # The shared filesystem and the source orb's private memory are separate checkpoints.
+    assert len(backend.checkpoints) == 2
 
     # Deleting Thread A must KEEP shared project snapshot `shared_ckpt_id` for future threads!
     _run(backend, tmp_path, {"ORB_OPERATION": "delete", "ORB_ID": "amp-thread-A"})
@@ -815,8 +816,7 @@ def test_project_snapshot_memory_promotion_and_custom_orb_type_shape_fallback(
         assert default_req.checkpoint_id == promoted_ckpt
         assert default_req.restore_memory is True
 
-        # 4. Larger ORB_TYPE="large" (16 vCPU, 32 GiB) safely cold-boots the same checkpoint
-        #    so it gets 16 vCPUs / 32 GiB instead of failing Prime's memory-shape check!
+        # 4. A different shape needs the original filesystem checkpoint, without VM memory.
         _run(
             backend,
             tmp_path,
@@ -829,7 +829,7 @@ def test_project_snapshot_memory_promotion_and_custom_orb_type_shape_fallback(
             },
         )
         large_req = backend.create_requests[-1]
-        assert large_req.checkpoint_id == promoted_ckpt
+        assert large_req.checkpoint_id == disk_ckpt
         assert not large_req.restore_memory
         assert large_req.cpu_cores == 16.0
         assert large_req.memory_gb == 32.0
@@ -958,7 +958,6 @@ def test_team_scope_isolation_across_templates_snapshots_standby_and_orb_types(
     finally:
         pool.close()
         promoter.close()
-
 
 
 

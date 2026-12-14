@@ -18,12 +18,11 @@ from prime_sandboxes import (
     SandboxClient,
 )
 
-from .config import OrbSpec, ProviderConfig, scope_label, sdk_team_param
+from .config import DispatchJob, OrbSpec, ProviderConfig, scope_label
 from .dispatcher import (
     ORB_TEMPLATE_LABEL,
     STANDBY_AMP_REFRESH_SCRIPT,
     TEMPLATE_PREWARM_SCRIPT,
-    TERMINAL_STATUSES,
     LogFn,
     _execute_when_gateway_ready,
     _poll_until_paused,
@@ -34,8 +33,12 @@ from .dispatcher import (
     _speculative_resume_for_bootstrap,
     default_log,
     expire_stale_project_snapshots,
+    get_unlisted_sandboxes,
+    list_active_sandboxes,
+    project_snapshot_for_spec,
     project_standby_key,
     snapshot_memory_mode,
+    stale_project_checkpoint,
     warm_template_key,
 )
 from .images import resolve_prime_image
@@ -65,7 +68,7 @@ def _extract_restored_checkpoint_id(sandbox: Sandbox) -> str | None:
 
 
 class SnapshotPromoter:
-    """Finalizes async pause checkpoints and promotes `ORB_SNAPSHOT_ID` to `restore_memory=True`."""
+    """Boot a clean VM from a shared filesystem checkpoint and save its memory for reuse."""
 
     def __init__(
         self,
@@ -209,6 +212,8 @@ class SnapshotPromoter:
         durable_disk = self._client.wait_for_checkpoint(
             disk_checkpoint_id, timeout_seconds=max(10.0, deadline - time.monotonic())
         )
+        if durable_disk.has_memory:
+            raise ValueError("A private pause checkpoint cannot be promoted to a project snapshot")
         disk_checkpoint_id = durable_disk.id
         self._store.set_project_snapshot(
             orb_snapshot_id, disk_checkpoint_id, mode="disk", team_id=spec.team_id
@@ -261,23 +266,26 @@ class SnapshotPromoter:
         adopted = False
         try:
             paused = self._client.pause(created.id)
-            _poll_until_paused(self._client, created.id, paused.error_message, deadline)
+            paused_sbx = _poll_until_paused(
+                self._client, created.id, paused.error_message, deadline
+            )
             durable = self._client.wait_for_checkpoint(
                 paused.checkpoint_id, timeout_seconds=max(10.0, deadline - time.monotonic())
             )
             self._store.set_project_snapshot(
-                orb_snapshot_id, durable.id, mode=target_mode, team_id=spec.team_id
+                orb_snapshot_id,
+                durable.id,
+                mode=target_mode,
+                team_id=spec.team_id,
+                disk_checkpoint_id=disk_checkpoint_id,
             )
             if self._on_standby_ready is not None:
                 with contextlib.suppress(Exception):
-                    paused_sbx = self._client.get(created.id)
                     adopted = bool(self._on_standby_ready(orb_snapshot_id, spec, paused_sbx))
         finally:
             if not adopted:
                 _safe_delete_sandbox(self._client, created.id)
 
-        if disk_checkpoint_id not in self._store.referenced_checkpoint_ids():
-            _safe_delete_checkpoint(self._client, disk_checkpoint_id, deadline)
         self._log(
             f"Promoted project snapshot {orb_snapshot_id} -> memory checkpoint {durable.id}"
             + (f" (adopted standby {created.id})" if adopted else "")
@@ -340,7 +348,9 @@ class StandbyPool:
         self._last_amp_refresh = 0.0
         self._amp_refresh_interval = 900.0
 
-    def start(self, *, run_background_worker: bool = True) -> None:
+    def start(
+        self, *, run_background_worker: bool = True, standbys: dict[str, Sandbox] | None = None
+    ) -> None:
         resolved_image = resolve_prime_image(
             self._config.default_spec.image,
             self._image_client,
@@ -348,7 +358,7 @@ class StandbyPool:
         )
         self._default_image = resolved_image
         self._default_key = warm_template_key(resolved_image, self._config.default_spec)
-        self.reconcile()
+        self.reconcile(standbys)
         if run_background_worker and self._target_count > 0:
             self._thread = threading.Thread(
                 target=self._worker_loop, name="prime-orbs-standby", daemon=True
@@ -401,9 +411,7 @@ class StandbyPool:
             return False
 
         key = project_standby_key(orb_snapshot_id, spec)
-        ckpt_id, _ = self._store.get_project_snapshot_entry(
-            orb_snapshot_id, team_id=spec.team_id
-        )
+        ckpt_id, _ = project_snapshot_for_spec(self._store, orb_snapshot_id, spec)
         evicted_ids: list[str] = []
         status = sandbox.status
         if status == "PAUSED" and not self._is_idle():
@@ -462,14 +470,13 @@ class StandbyPool:
             _safe_delete_sandbox(self._client, sbx_id)
         return adopted
 
-    def reconcile(self) -> None:
+    def reconcile(self, standbys: dict[str, Sandbox] | None = None) -> None:
         """Re-adopt live base & project standby VMs across restarts; drain stale/excess ones."""
         default_team = self._config.default_spec.team_id
         expected_scope_suffix = f"|scope={scope_label(default_team)}"
         claimed_orb_ids = set(self._store.all_orb_sandboxes().values())
         valid_snapshots = self._store.all_project_snapshots(team_id=default_team)
         persisted = self._store.all_standby_ids()
-        discovered_by_id: dict[str, Sandbox] = {}
 
         for key in persisted:
             if (
@@ -477,40 +484,26 @@ class StandbyPool:
                 and key.endswith(expected_scope_suffix)
                 and len(self._project_targets) < self._max_project_standbys
             ):
-                snap_part = key.split("|", 1)[0].removeprefix("snap:")
+                snap_part = key.rsplit("|", 3)[0].removeprefix("snap:")
                 if snap_part in valid_snapshots:
-                    self._project_targets[key] = (snap_part, self._config.default_spec)
+                    for orb_type in (None, *self._config.orb_types):
+                        spec = self._config.resolve_spec(
+                            DispatchJob("spawn", "", orb_type=orb_type)
+                        )
+                        if spec.gpu_count == 0 and project_standby_key(snap_part, spec) == key:
+                            self._project_targets[key] = (snap_part, spec)
+                            break
 
-        # List standby sandboxes first so persisted IDs already returned in the list page
-        # skip individual GET /sandbox/{id} round-trips on daemon startup!
-        cursor: str | None = None
-        seen_cursors: set[str] = set()
-        listed_ids: set[str] = set()
-        with contextlib.suppress(APIError):
-            while True:
-                page = self._client.list(
-                    team_id=sdk_team_param(default_team),
-                    labels=[ORB_STANDBY_LABEL],
-                    per_page=100,
-                    cursor=cursor,
-                )
-                for sbx in page.sandboxes:
-                    listed_ids.add(sbx.id)
-                    if sbx.id not in claimed_orb_ids and sbx.status not in TERMINAL_STATUSES:
-                        discovered_by_id[sbx.id] = sbx
-                if not page.has_next or not page.next_cursor or page.next_cursor in seen_cursors:
-                    break
-                seen_cursors.add(page.next_cursor)
-                cursor = page.next_cursor
-
-        for ids in persisted.values():
-            for sbx_id in ids:
-                if sbx_id in claimed_orb_ids or sbx_id in listed_ids:
-                    continue
-                with contextlib.suppress(APIError):
-                    sbx = self._client.get(sbx_id)
-                    if sbx.status not in TERMINAL_STATUSES:
-                        discovered_by_id[sbx.id] = sbx
+        if standbys is None:
+            standbys = {}
+            with contextlib.suppress(APIError):
+                standbys = list_active_sandboxes(self._client, ORB_STANDBY_LABEL, default_team)
+        discovered_by_id = {
+            sid: sbx for sid, sbx in standbys.items() if sid not in claimed_orb_ids
+        }
+        persisted_id_set = {sid for ids in persisted.values() for sid in ids}
+        missing = persisted_id_set - claimed_orb_ids - discovered_by_id.keys()
+        discovered_by_id.update(get_unlisted_sandboxes(self._client, missing))
 
         allowed_quotas: dict[str, int] = {}
         expected_ckpt_by_key: dict[str, str | None] = {}
@@ -524,8 +517,8 @@ class StandbyPool:
         if self._max_project_standbys > 0:
             for proj_key, (snap_id, spec) in self._project_targets.items():
                 allowed_quotas[proj_key] = self._project_quota_unlocked(proj_key)
-                expected_ckpt_by_key[proj_key] = self._store.get_project_snapshot(
-                    snap_id, team_id=spec.team_id
+                expected_ckpt_by_key[proj_key], _ = project_snapshot_for_spec(
+                    self._store, snap_id, spec
                 )
 
         label_to_key = {standby_key_label(k): k for k in allowed_quotas}
@@ -536,7 +529,6 @@ class StandbyPool:
         # probe it before draining so a daemon started against a fresh/empty `state_dir` never
         # mistakes a live claimed user orb (which permanently carries `amp-orb-standby`) for an
         # unclaimed standby VM!
-        persisted_id_set = {sid for ids in persisted.values() for sid in ids}
         for sbx in discovered_by_id.values():
             matched_key = next(
                 (label_to_key[lbl] for lbl in sbx.labels if lbl in label_to_key), None
@@ -594,6 +586,10 @@ class StandbyPool:
                 if st == "RUNNING"
             ]
 
+        # Creating or resuming a standby already runs the guest preparation script. Don't
+        # take it back out of rotation for another update on the first maintenance pass.
+        if not running_reconciled:
+            self._last_amp_refresh = self._last_gateway_keepalive = time.monotonic()
         for sbx_id in running_reconciled:
             _prefetch_gateway_auth_async(self._client, sbx_id)
 
@@ -603,14 +599,22 @@ class StandbyPool:
 
     def claim(
         self,
-        resolved_image: str,
         spec: OrbSpec,
         deadline: float,
         log: LogFn,
     ) -> tuple[str, bool] | None:
-        if self._target_count <= 0 or spec.gpu_count > 0:
+        if self._target_count <= 0 or spec.gpu_count > 0 or not self._default_image:
             return None
-        return self._claim_from_bucket(warm_template_key(resolved_image, spec), deadline, log)
+        image = self._default_image
+        if spec.image not in (self._config.default_spec.image, image):
+            # An override can still be another alias for the pool image.
+            image = resolve_prime_image(
+                spec.image, self._image_client, deadline=deadline, team_id=spec.team_id
+            )
+        key = warm_template_key(image, spec)
+        if key != self._default_key:
+            return None
+        return self._claim_from_bucket(key, deadline, log)
 
     def claim_project(
         self,
@@ -703,7 +707,7 @@ class StandbyPool:
         with self._lock:
             for proj_key in list(self._project_targets):
                 snap_id, spec = self._project_targets[proj_key]
-                ckpt_id, _ = self._store.get_project_snapshot_entry(snap_id, team_id=spec.team_id)
+                ckpt_id, _ = project_snapshot_for_spec(self._store, snap_id, spec)
                 if ckpt_id is None:
                     self._project_targets.pop(proj_key, None)
                     for sid, _ in self._pool.pop(proj_key, ()):
@@ -715,9 +719,7 @@ class StandbyPool:
                 # a hot project standby ready before replenishing the fallback base standby.
                 target: tuple[str, str | None, OrbSpec] | None = None
                 for proj_key, (snap_id, spec) in reversed(list(self._project_targets.items())):
-                    ckpt_id, mode = self._store.get_project_snapshot_entry(
-                        snap_id, team_id=spec.team_id
-                    )
+                    ckpt_id, mode = project_snapshot_for_spec(self._store, snap_id, spec)
                     if not ckpt_id or mode == "uploading":
                         continue
                     quota = self._project_quota_unlocked(proj_key)
@@ -755,6 +757,7 @@ class StandbyPool:
         if not self._is_idle():
             return 0
         cooled = 0
+        failed: set[str] = set()
         while self._is_idle():
             # Pop the candidate out of the pool before pausing so a concurrent spawn can never
             # claim a VM that is in the middle of being paused!
@@ -762,7 +765,7 @@ class StandbyPool:
                 picked: tuple[str, str] | None = None
                 for key, items in self._pool.items():
                     for idx, (sid, st) in enumerate(items):
-                        if st == "RUNNING":
+                        if st == "RUNNING" and sid not in failed:
                             items.pop(idx)
                             picked = (key, sid)
                             break
@@ -785,6 +788,8 @@ class StandbyPool:
                 with self._lock:
                     bucket = self._pool.setdefault(key, [])
                     if final_status == "RUNNING":
+                        # Leave a failed pause claimable until the next maintenance pass.
+                        failed.add(sbx_id)
                         bucket.insert(0, (sbx_id, "RUNNING"))
                     else:
                         bucket.append((sbx_id, "PAUSED"))
@@ -1026,9 +1031,7 @@ class StandbyPool:
     ) -> Sandbox | None:
         if spec.gpu_count > 0:
             return None
-        ckpt_id, snap_mode = self._store.get_project_snapshot_entry(
-            orb_snapshot_id, team_id=spec.team_id
-        )
+        ckpt_id, snap_mode = project_snapshot_for_spec(self._store, orb_snapshot_id, spec)
         if not ckpt_id or snap_mode == "uploading":
             return None
 
@@ -1076,10 +1079,11 @@ class StandbyPool:
             self._log(f"Prepared warm project standby ({orb_snapshot_id}) {prepared.id}")
             return prepared.model_copy(update={"status": "RUNNING"})
         except APIError as exc:
-            self._log(
-                f"Warning: project standby create failed for {orb_snapshot_id} ({exc}); pruning"
-            )
-            self._store.remove_project_snapshot(orb_snapshot_id, team_id=spec.team_id)
+            self._log(f"Warning: project standby create failed for {orb_snapshot_id} ({exc})")
+            if stale_project_checkpoint(exc):
+                self._store.remove_project_snapshot(
+                    orb_snapshot_id, team_id=spec.team_id, checkpoint_id=ckpt_id
+                )
             return None
         except Exception as exc:
             self._log(
@@ -1091,9 +1095,9 @@ class StandbyPool:
         deadline = time.monotonic() + 120.0
         try:
             paused = self._client.pause(sandbox.id)
-            _poll_until_paused(self._client, sandbox.id, paused.error_message, deadline)
+            cooled = _poll_until_paused(self._client, sandbox.id, paused.error_message, deadline)
             self._log(f"Auto-paused idle standby sandbox {sandbox.id}")
-            return self._client.get(sandbox.id)
+            return cooled
         except Exception as exc:
             self._log(f"Warning: could not auto-pause standby sandbox {sandbox.id}: {exc}")
             return None
@@ -1187,9 +1191,7 @@ class StandbyPool:
                     self._default_key
                 )
             for proj_key, (snap_id, spec) in self._project_targets.items():
-                ckpt_id, mode = self._store.get_project_snapshot_entry(
-                    snap_id, team_id=spec.team_id
-                )
+                ckpt_id, mode = project_snapshot_for_spec(self._store, snap_id, spec)
                 if ckpt_id and mode != "uploading":
                     expected_by_key[proj_key] = ckpt_id
 

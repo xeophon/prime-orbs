@@ -12,13 +12,21 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from prime_sandboxes import ImageClient, SandboxClient
+from prime_sandboxes import APIError, ImageClient, SandboxClient
 
 from .config import DispatchJob, ProviderConfig
-from .dispatcher import _poll_until_paused, default_log, run_dispatch, sync_known_orbs
-from .standby import SnapshotPromoter, StandbyPool
+from .dispatcher import (
+    ORB_MANAGED_LABEL,
+    _poll_until_paused,
+    default_log,
+    list_active_sandboxes,
+    run_dispatch,
+    sync_known_orbs,
+)
+from .standby import ORB_STANDBY_LABEL, SnapshotPromoter, StandbyPool
 from .state import SnapshotStore, orb_lock
 from .transport import create_tuned_clients
 
@@ -162,23 +170,23 @@ class DispatchDaemon:
         with contextlib.suppress(OSError):
             self.socket_path.unlink()
 
-        # Keep `dispatch` startup crisp: warm the Prime API socket and reconcile index + standbys.
-        api_client = getattr(self.sandbox_client, "client", None)
-        if api_client is not None:
-            from .transport import prewarm_api_connection
-
-            threading.Thread(
-                target=prewarm_api_connection,
-                args=(api_client,),
-                name="prime-api-prewarm",
-                daemon=True,
-            ).start()
-
+        # Prime matches labels with AND, so fetch the two independent inventories in parallel.
+        team_id = self._base_config.default_spec.team_id
+        standbys = None
         try:
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="prime-index") as pool:
+                managed = pool.submit(
+                    list_active_sandboxes, self.sandbox_client, ORB_MANAGED_LABEL, team_id
+                )
+                with contextlib.suppress(APIError):
+                    standbys = list_active_sandboxes(
+                        self.sandbox_client, ORB_STANDBY_LABEL, team_id
+                    )
             sync_known_orbs(
                 self.sandbox_client,
                 self._store,
-                team_id=self._base_config.default_spec.team_id,
+                managed.result() | (standbys or {}),
+                team_id=team_id,
                 log_fn=default_log,
             )
             self._authoritative_index = True
@@ -187,7 +195,9 @@ class DispatchDaemon:
             self._authoritative_index = False
 
         try:
-            self.standby_pool.start(run_background_worker=self._enable_standby_worker)
+            self.standby_pool.start(
+                run_background_worker=self._enable_standby_worker, standbys=standbys
+            )
         except Exception as exc:
             default_log(f"Warning: standby pool initialization skipped: {exc}")
 
@@ -237,8 +247,6 @@ class DispatchDaemon:
                     same_scope = same_state_dir and (
                         config.default_spec.team_id == daemon._base_config.default_spec.team_id
                     )
-                    if same_state_dir and job.operation == "spawn":
-                        daemon.standby_pool.touch_activity()
                     run_dispatch(
                         job,
                         config,
@@ -271,6 +279,10 @@ class DispatchDaemon:
                             daemon.cancel_deferred_pause if same_state_dir else None
                         ),
                     )
+                    # Claims wake the worker themselves, after reserving their VM. Waking it
+                    # earlier can let pre-warming take the only paused standby after idle.
+                    if same_state_dir and job.operation == "spawn":
+                        daemon.standby_pool.touch_activity()
                     send_event({"type": "done", "exit_code": 0})
                 except Exception as exc:
                     send_event(
